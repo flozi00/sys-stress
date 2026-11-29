@@ -933,7 +933,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.dtype:
         extra += ["--dtype", *args.dtype]
 
-    if args.command == "p2p":
+    def _p2p_pairs(selected, extra, report):
         # One child per GPU *pair*: on this class of system all eight cards
         # cannot share one CUDA context (mixed HMM/ATS addressing modes), so
         # the pairs are measured two at a time.
@@ -950,6 +950,9 @@ def main(argv: list[str] | None = None) -> int:
             else:
                 report["p2p"].append({"src": src["index"], "dst": dst["index"],
                                       "skipped": "pair could not be measured"})
+
+    if args.command == "p2p":
+        _p2p_pairs(selected, extra, report)
     else:
         for gpu in selected:
             print(f">> GPU {gpu['index']}: {gpu['name']}", file=sys.stderr, flush=True)
@@ -958,15 +961,7 @@ def main(argv: list[str] | None = None) -> int:
                 report["gpus"].append(child["gpus"][0])
 
         if args.command == "all" and len(selected) > 1:
-            print(">> P2P between all GPU pairs", file=sys.stderr, flush=True)
-            child = _spawn("p2p", selected, extra)
-            if child:
-                report["p2p"] = child.get("p2p", [])
-            else:
-                report["p2p"] = [{
-                    "skipped": "GPUs cannot share one CUDA context on this host "
-                               "(mixed HMM/ATS addressing modes)",
-                }]
+            _p2p_pairs(selected, extra, report)
 
     if not args.quiet:
         print_report(report)
