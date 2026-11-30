@@ -87,6 +87,20 @@ limit, sustained TFLOP/s and HBM bandwidth with its share of the datasheet
 peak, the node total and the acceptance criteria.  Repeatable — one page per
 run, so a multi-node delivery gets one proof page per node.
 
+### Re-issuing a report with a different date
+
+The cover date is the measurement timestamp from the JSON.  `--date` overrides
+it without touching the raw data — useful when a report is re-issued later:
+
+```bash
+python3 report.py results/bench-*.json -o report.pdf --date now
+python3 report.py results/bench-*.json -o report.pdf --date 2026-11-30T12:08
+```
+
+`now` uses the current local time; anything else is parsed as an ISO timestamp.
+The footer always shows the actual generation time, so the two stay
+distinguishable.
+
 ```bash
 export SYS_STRESS_STRESS_JSON=~/stress-hgx-b300.json   # picked up by --pdf
 ./run_remote.sh --pdf all

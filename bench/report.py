@@ -847,12 +847,21 @@ def main(argv: list[str] | None = None) -> int:
                              "burn-in numbers as a full-load proof page. "
                              "Repeatable (one page per run).")
     parser.add_argument("--lang", choices=sorted(STRINGS), default="de")
+    parser.add_argument("--date", metavar="WHEN",
+                        help="override the measurement date shown on the cover: "
+                             "an ISO timestamp, or 'now' for the current time")
     parser.add_argument("--html-only", action="store_true",
                         help="write the HTML but skip PDF conversion")
     args = parser.parse_args(argv)
 
     with open(args.report, encoding="utf-8") as fh:
         report = json.load(fh)
+
+    if args.date:
+        if args.date.lower() == "now":
+            report["timestamp"] = datetime.now().astimezone().isoformat()
+        else:
+            report["timestamp"] = args.date
 
     t = STRINGS[args.lang]
     meta = {
