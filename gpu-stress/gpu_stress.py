@@ -450,6 +450,7 @@ class StressConfig:
     burn_dim: int = 0  # 0 = autotune (fp8) / 8192 (torch)
     burn_replays: int = 20
     gemm_mix: str = "5:1"
+    autotune_timeout: float = 120.0
 
 
 def parse_gemm_mix(value: str) -> str:
@@ -554,6 +555,54 @@ def _prepare_fp8_buffers(dev, n: int, n_streams: int) -> list:
     raise torch.OutOfMemoryError("could not fit fp8 burn buffers in VRAM")
 
 
+def _watchdog(seconds: float, what: str, remedy: str) -> threading.Event:
+    """Abort the process if ``what`` makes no progress within ``seconds``.
+
+    A hung CUDA call cannot be interrupted from Python — the thread sits in a
+    futex while the GPU spins at 100 % utilisation.  The only honest option is
+    to fail loudly with the remedy instead of burning forever.
+    """
+    done = threading.Event()
+
+    def _fire() -> None:
+        if not done.wait(seconds):
+            LOGGER.error(
+                "%s did not finish within %.0f s — the GPU is hung (100 %% "
+                "utilisation, no progress). %s", what, seconds, remedy,
+            )
+            LOGGER.error("Aborting instead of hanging forever.")
+            os._exit(3)
+
+    threading.Thread(target=_fire, daemon=True).start()
+    return done
+
+
+_PROGRESS: dict[int, float] = {}
+
+
+def _start_stall_watchdog(device: int, timeout: float) -> None:
+    """Abort if the burn loop stops completing iterations.
+
+    A deadlocked graph replay leaves the GPU at 100 % utilisation with no
+    progress and no error, so the only way to notice is a heartbeat.
+    """
+    _PROGRESS[device] = time.monotonic()
+
+    def _fire() -> None:
+        while True:
+            time.sleep(min(10.0, max(1.0, timeout / 4.0)))
+            last = _PROGRESS.get(device, 0.0)
+            if time.monotonic() - last > timeout:
+                LOGGER.error(
+                    "[GPU %d] no iteration completed in %.0f s — the GPU is "
+                    "hung (100 %% utilisation, no progress). Aborting.",
+                    device, timeout,
+                )
+                os._exit(3)
+
+    threading.Thread(target=_fire, daemon=True).start()
+
+
 def _autotune_fp8_dim(
     device: int,
     dev,
@@ -591,6 +640,11 @@ def _autotune_fp8_dim(
     best_n, best_tflops, best_bufs = -1, -1.0, None
     with torch.no_grad():
         for cand in candidates:
+            done = _watchdog(
+                cfg.autotune_timeout, f"autotune dim={cand}",
+                "Pass --burn-dim <n> with a size that is known to work "
+                "(e.g. --burn-dim 8192).",
+            )
             try:
                 bufs = [_make_fp8_buffers(dev, cand) for _ in range(n_streams)]
                 torch.cuda.synchronize(device)
@@ -618,14 +672,18 @@ def _autotune_fp8_dim(
                                 fa_f32.to(torch.bfloat16)
                                 fb_f32.to(torch.bfloat16)
                     graphs.append((st, g))
-                # Bench: 3 timed replays, all streams.
+                # Bench: 3 timed replays per stream, one stream at a time.
+                # Replaying several bf16 cuBLAS graphs concurrently deadlocks
+                # the driver on sm_120 at some dims (6144 hangs forever while
+                # the GPU spins at 100 %); sequential replay ranks the
+                # candidates just as well and cannot deadlock.
                 torch.cuda.synchronize(device)
                 t0 = time.perf_counter()
                 for _ in range(3):
                     for st, g in graphs:
                         with torch.cuda.stream(st):
                             g.replay()
-                    torch.cuda.synchronize(device)
+                        torch.cuda.synchronize(device)
                 ms = (time.perf_counter() - t0) / 3 * 1000.0
                 # FLOPs per graph: reps*(n_fp8 + n_bf16) gemms of 2n^3.
                 flops = reps * (n_fp8 + n_bf16) * 2.0 * cand**3 * n_streams
@@ -638,19 +696,28 @@ def _autotune_fp8_dim(
                 # the incumbent by 3 % to win: at boost clocks a small GEMM can
                 # be marginally faster, but at the power limit it draws less
                 # power, which is the opposite of what a burn-in wants.
-                if tflops > best_tflops * 1.03:
+                keep = tflops > best_tflops * 1.03
+                if keep:
                     if best_bufs is not None:
                         del best_bufs
                     best_n, best_tflops, best_bufs = cand, tflops, bufs
-                else:
-                    del bufs
+                # Drop the graphs BEFORE the buffers: a captured graph keeps the
+                # memory pool alive, so freeing the buffers first leaves the
+                # allocator with blocks it cannot hand out again and the next
+                # capture can deadlock (seen on sm_120 at dim 6144).
                 for st, g in graphs:
                     del g
+                del graphs
+                if not keep:
+                    del bufs
+                torch.cuda.synchronize(device)
                 torch.cuda.empty_cache()
             except torch.OutOfMemoryError:
                 del bufs
                 torch.cuda.empty_cache()
                 continue
+            finally:
+                done.set()
     if best_bufs is None:
         raise torch.OutOfMemoryError("autotune could not fit any fp8 candidate")
     del s, one
@@ -769,6 +836,7 @@ def _run_fp8_burn(
         last_log = time.time()
         local_iters = 0
         sampler.reset()
+        _start_stall_watchdog(device, cfg.autotune_timeout)
         with torch.no_grad():
             while time.time() < deadline and not stop.is_set():
                 # Device-wide sync timing (CUDA events don't track the
@@ -808,6 +876,7 @@ def _run_fp8_burn(
                 result.sum_bandwidth += bw
                 local_iters += 1
                 result.iterations = local_iters
+                _PROGRESS[device] = time.monotonic()
 
                 if cfg.error_check and (local_iters & 7) == 0:
                     for i, bufs in enumerate(streams_bufs):
@@ -978,6 +1047,7 @@ def _run_torch_burn(
         last_log = time.time()
         local_iters = 0
         sampler.reset()
+        _start_stall_watchdog(device, cfg.autotune_timeout)
         sampler.phase = "compute"
         while time.time() < deadline and not stop.is_set():
             # Wall-clock timing around a device-wide sync: CUDA events
@@ -1002,6 +1072,7 @@ def _run_torch_burn(
             result.sum_bandwidth += bw
             local_iters += 1
             result.iterations = local_iters
+            _PROGRESS[device] = time.monotonic()
 
             if cfg.error_check and (local_iters & 15) == 0:
                 for i, (a, b, c, x, y, z, m1, m2) in enumerate(streams_bufs):
@@ -1299,6 +1370,13 @@ def build_parser() -> argparse.ArgumentParser:
         type=int,
         default=4,
         help="Parallel CUDA streams per GPU for the torch burn backend.",
+    )
+    parser.add_argument(
+        "--autotune-timeout",
+        type=float,
+        default=120.0,
+        help="Seconds a single autotune candidate may take before the run is "
+             "aborted (a hung CUDA capture cannot be interrupted).",
     )
     parser.add_argument(
         "--burn-dim",
@@ -1720,6 +1798,7 @@ def _run_workers(args, devices: list[int], log_path: str) -> int:
             burn_dim=args.burn_dim,
             burn_replays=args.burn_replays,
             gemm_mix=args.gemm_mix,
+            autotune_timeout=args.autotune_timeout,
         )
         _write_json(args.json, results, devices, elapsed, cfg, args)
     return code
@@ -1760,6 +1839,7 @@ def main(argv: list[str] | None = None) -> int:
         burn_dim=args.burn_dim,
         burn_replays=args.burn_replays,
         gemm_mix=args.gemm_mix,
+        autotune_timeout=args.autotune_timeout,
     )
 
     effective_backend = resolve_backend(cfg.compute_backend)

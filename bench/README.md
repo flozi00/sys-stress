@@ -46,6 +46,28 @@ Optional environment variables:
 | `SYS_STRESS_PYTHON` | `~/bench-venv/bin/python` | interpreter on the target |
 | `SYS_STRESS_TORCH_INDEX` | `https://download.pytorch.org/whl/cu130` | wheel index for bootstrap |
 
+## Two GPUs in one chassis: the module power budget
+
+A DGX Station shares one power budget across GPU, CPU and memory.  Adding a
+second card makes the platform lower that budget: with a GB300 plus an RTX PRO
+6000 the module reports **1250 W instead of 1600 W**, and the GB300 then holds
+~1040 W under full load instead of ~1290 W — about 11 % less tensor throughput,
+while HBM bandwidth and FP32 stay identical.  That is a platform power setting,
+not a defect, and `bench.py` records it (`module_power_limit_w` vs
+`module_power_default_w`) so the report can show the binding limit instead of
+the sum of the GPU limits.
+
+Two consequences for a burn-in:
+
+- A per-GPU power gate (`--min-power-fraction 0.95`) is meaningless when the
+  module budget caps the card: the GB300 sits at ~80 % of its own 1300 W limit
+  because the rest of the budget goes to the other GPU.  Run without a gate and
+  read the module row, or gate on the module.
+- Measure each GPU in its own process (`bench.py` and `gpu_stress.py` already
+  do).  A GB300 in ATS mode next to a card in HMM mode can make
+  `cudaGetDeviceCount()` fail with `cudaErrorSystemNotReady` (802) when both are
+  opened in one process.
+
 ## Driver upgrade
 
 A kernel update can leave the GPU driver dead (the DKMS package is removed or

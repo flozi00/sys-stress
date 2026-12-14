@@ -79,7 +79,7 @@ def gpu_health() -> tuple[list[dict[str, Any]], bool]:
     """Per-GPU health. Returns (gpus, driver_ok)."""
     names = smi("index,name,driver_version,memory.total,power.limit,power.default_limit,"
                 "clocks.max.sm,temperature.gpu,power.draw,clocks.sm,pcie.link.gen.current,"
-                "pcie.link.width.current,ecc.mode.current")
+                "pcie.link.width.current,ecc.mode.current,pcie.link.gen.max")
     if not names:
         return [], False
 
@@ -90,7 +90,7 @@ def gpu_health() -> tuple[list[dict[str, Any]], bool]:
 
     gpus = []
     for row in names:
-        row += [""] * (13 - len(row))
+        row += [""] * (14 - len(row))
         idx = row[0]
         e = ecc_by_index.get(idx, [])
         e += [""] * (6 - len(e))
@@ -108,6 +108,7 @@ def gpu_health() -> tuple[list[dict[str, Any]], bool]:
             "pcie_gen": to_int(row[10]),
             "pcie_width": to_int(row[11]),
             "ecc_mode": row[12],
+            "pcie_gen_max": to_int(row[13]),
             "ecc_corrected_volatile": to_int(e[1]),
             "ecc_uncorrected_volatile": to_int(e[2]),
             "ecc_corrected_aggregate": to_int(e[3]),
@@ -118,13 +119,26 @@ def gpu_health() -> tuple[list[dict[str, Any]], bool]:
 
 
 def module_power_limit() -> float | None:
-    """Module (GPU+CPU+memory) power budget from nvidia-smi -q -d POWER."""
+    """Module (GPU+CPU+memory) power budget from nvidia-smi -q -d POWER.
+
+    The block lists a per-GPU section first (often all N/A) and the module
+    section after it, so take the first *numeric* Current Power Limit inside
+    the module block — not the first match in the whole output.
+    """
     text = run(["nvidia-smi", "-q", "-d", "POWER"])
-    block = text.split("Module Power Readings")
-    if len(block) < 2:
-        return None
-    m = re.search(r"Current Power Limit\s*:\s*([\d.]+)\s*W", block[1])
-    return float(m.group(1)) if m else None
+    # One "Module Power Readings" block per GPU; only the block that belongs to
+    # the module itself carries numbers (the others are all N/A).  Stop each
+    # block at the next device header so a GPU's own ceiling limit (e.g. 1300 W)
+    # is never mistaken for the module budget.
+    for part in text.split("Module Power Readings")[1:]:
+        for line in part.splitlines():
+            if line.startswith("GPU "):
+                break
+            if "Current Power Limit" in line:
+                m = re.search(r"([\d.]+)\s*W", line)
+                if m:
+                    return float(m.group(1))
+    return None
 
 
 def edac() -> tuple[int | None, int | None]:
@@ -206,8 +220,12 @@ def build_checks(snapshot: dict[str, Any]) -> list[dict[str, str]]:
     else:
         add("Kernelmodul", "nicht geladen", "fail")
 
-    ecc_ok = all((g.get("ecc_mode") or "").lower().startswith("enabled") for g in gpus)
-    add("ECC", "aktiviert" if ecc_ok else "nicht aktiviert", "ok" if ecc_ok else "warn")
+    ecc_states = [(g.get("index"), (g.get("ecc_mode") or "").lower().startswith("enabled"))
+                  for g in gpus]
+    ecc_ok = all(state for _idx, state in ecc_states)
+    add("ECC", " · ".join(f"GPU {idx}: {'aktiviert' if state else 'nicht aktiviert'}"
+                          for idx, state in ecc_states),
+        "ok" if ecc_ok else "warn")
 
     corr = sum(g.get("ecc_corrected_aggregate") or 0 for g in gpus)
     uncorr = sum(g.get("ecc_uncorrected_aggregate") or 0 for g in gpus)
@@ -231,15 +249,24 @@ def build_checks(snapshot: dict[str, Any]) -> list[dict[str, str]]:
         add("EDAC (Host-RAM)", f"{ce} korrigierbar, {ue} unkorrigierbar",
             "ok" if (ce or 0) == 0 and (ue or 0) == 0 else ("fail" if ue else "warn"))
 
-    links = {f"Gen{g.get('pcie_gen')} x{g.get('pcie_width')}" for g in gpus}
-    add("PCIe-Link", ", ".join(sorted(links)) or "–",
+    links = []
+    for g in gpus:
+        gen, gen_max, width = g.get("pcie_gen"), g.get("pcie_gen_max"), g.get("pcie_width")
+        text = f"GPU {g.get('index')}: Gen{gen} x{width}"
+        if gen_max and gen and gen_max > gen:
+            text += f" (max Gen{gen_max}, Leerlauf-Downgrade)"
+        links.append(text)
+    add("PCIe-Link", " · ".join(links) or "–",
         "ok" if all((g.get("pcie_width") or 0) >= 16 for g in gpus) else "warn")
 
-    temps = [g.get("temp_gpu_c") for g in gpus if g.get("temp_gpu_c") is not None]
+    temps = [(g.get("index"), g.get("temp_gpu_c")) for g in gpus
+             if g.get("temp_gpu_c") is not None]
     if temps:
-        hottest = max(temps)
-        add("Temperatur (Leerlauf)", f"{hottest} °C",
-            "ok" if hottest < 60 else ("warn" if hottest < 80 else "fail"))
+        hottest = max(t for _i, t in temps)
+        # Passive workstation cards idle in the 60s; only a real outlier warns.
+        add("Temperatur (Leerlauf)",
+            " · ".join(f"GPU {i}: {t} °C" for i, t in temps),
+            "ok" if hottest < 75 else ("warn" if hottest < 85 else "fail"))
 
     limits = {g.get("power_limit_w") for g in gpus if g.get("power_limit_w")}
     module = snapshot.get("module_power_limit_w")

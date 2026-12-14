@@ -183,6 +183,10 @@ detected).
                         ~16 % more TFLOP/s at the same power)
     --json PATH         write the run summary as JSON (per-GPU power, throughput, bandwidth,
                         errors) — report.py --stress embeds it in the PDF as a proof page
+    --autotune-timeout  Seconds a single autotune candidate (or a burn iteration) may take before
+                        the run aborts with a clear message (default: 120). A hung CUDA call cannot
+                        be interrupted from Python, so a watchdog is the only way to fail loudly
+                        instead of spinning at 100 % utilisation forever
     --burn-dim          force the GEMM dim instead of autotuning it (0 = autotune). A large dim
                         (e.g. 16384) draws more power; a small one can win the autotune at boost
                         clocks and then leave 2-3 % of the power budget unused
@@ -219,6 +223,17 @@ Full runbook, expected numbers and troubleshooting:
 # 8-GPU burn-in acceptance run: fails unless every card holds >=95 % of its power limit
 python3 gpu_stress.py --duration 2h --burn-dim 16384 --min-power-fraction 0.95
 ```
+
+### Known driver deadlock: concurrent bf16 graph replay on sm_120
+
+On the RTX PRO 6000 Blackwell (sm_120) replaying several captured bf16 cuBLAS
+graphs **concurrently** deadlocks the driver at some matrix dims — dim 6144
+hangs forever while the GPU spins at 100 % utilisation and no error is raised.
+The same graphs replay fine one stream at a time, and dim 8192/16384 replay
+fine concurrently. The autotune therefore benchmarks candidates sequentially
+(one stream at a time), which ranks them identically and cannot deadlock, and
+both burn loops carry a stall watchdog so a hang aborts with a message instead
+of running forever. If you pin `--burn-dim`, prefer 8192 or 16384 on sm_120.
 
 `--burn-dim 16384` pins the GEMM size instead of autotuning it: the autotune
 maximises TFLOP/s at boost clocks and can pick a small GEMM that then draws

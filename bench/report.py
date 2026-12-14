@@ -674,7 +674,8 @@ def p2p_section(report: dict[str, Any], t: dict[str, str]) -> str:
             f'{"".join(rows)}</table>')
 
 
-def stress_section(stress: dict[str, Any], t: dict[str, str]) -> str:
+def stress_section(stress: dict[str, Any], t: dict[str, str],
+                   module_limit: float | None = None) -> str:
     """Full-load proof: the burn-in numbers as evidence, one page.
 
     Rendered from the JSON that ``gpu_stress.py --json`` writes, so every
@@ -718,7 +719,11 @@ def stress_section(stress: dict[str, Any], t: dict[str, str]) -> str:
         )
     total_w = system.get("power_mean_w")
     total_limit = system.get("power_limit_w")
-    total_pct = 100.0 * (system.get("power_fraction") or 0.0)
+    # A second card shares one module budget, so the sum of the GPU limits can
+    # be higher than what the platform actually allows.  Show the binding one.
+    if module_limit and total_limit and module_limit < total_limit:
+        total_limit = module_limit
+    total_pct = (100.0 * total_w / total_limit) if (total_w and total_limit) else 0.0
     power_rows.append(
         f'<tr class="total"><td>{esc(t["stress_system"])}</td>'
         f'<td class="num">{num(total_w, 0)} W</td>'
@@ -850,8 +855,12 @@ def render(report: dict[str, Any], meta: dict[str, str], lang: str,
     ]
     for run in health or []:
         body.append(health_section(run, t))
+    module_limits = [g["info"].get("module_power_limit_w")
+                     for g in report.get("gpus", [])
+                     if g.get("info", {}).get("module_power_limit_w")]
+    module_limit = min(module_limits) if module_limits else None
     for run in stress or []:
-        body.append(stress_section(run, t))
+        body.append(stress_section(run, t, module_limit=module_limit))
     for gpu in report.get("gpus", []):
         body.append(gpu_section(gpu, t))
     body.append('<div class="pagebreak"></div>')
