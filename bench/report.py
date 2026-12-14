@@ -99,6 +99,27 @@ STRINGS: dict[str, dict[str, str]] = {
         "stress_gate": "Power-Gate",
         "stress_verdict": "Ergebnis",
         "stress_no_gate": "kein Gate gesetzt",
+        "health": "Funktionsprüfung",
+        "health_note": "Zustandsaufnahme der Maschine (health.py): Treiber und "
+                       "Kernelmodul, ECC- und Xid-Fehler, Host-RAM-ECC, "
+                       "PCIe-Anbindung, Temperatur im Leerlauf, Power-Limit und "
+                       "Datenträger. Jeder Prüfpunkt wird aus dem System "
+                       "ausgelesen; nicht auswertbare Punkte erscheinen als "
+                       "„nicht geprüft“ und nicht als bestanden.",
+        "health_check": "Prüfpunkt",
+        "health_value": "Ergebnis",
+        "health_status": "Status",
+        "health_passed": "BESTANDEN",
+        "health_warned": "MIT HINWEISEN",
+        "health_failed": "FEHLER GEFUNDEN",
+        "health_ok": "OK",
+        "health_warn": "HINWEIS",
+        "health_fail": "FEHLER",
+        "health_unknown": "NICHT GEPRÜFT",
+        "health_host": "Host",
+        "health_kernel": "Kernel",
+        "health_arch": "Architektur",
+        "health_time": "Aufnahme",
     },
     "en": {
         "kicker": "Hardware benchmark",
@@ -167,6 +188,27 @@ STRINGS: dict[str, dict[str, str]] = {
         "stress_gate": "Power gate",
         "stress_verdict": "Result",
         "stress_no_gate": "no gate set",
+        "health": "Function check",
+        "health_note": "Machine state snapshot (health.py): driver and kernel "
+                       "module, ECC and Xid errors, host RAM ECC, PCIe link, "
+                       "idle temperature, power limit and storage. Every item "
+                       "is read from the system; items that cannot be "
+                       "evaluated are shown as \"not checked\", never as "
+                       "passed.",
+        "health_check": "Check",
+        "health_value": "Result",
+        "health_status": "Status",
+        "health_passed": "PASSED",
+        "health_warned": "WITH NOTES",
+        "health_failed": "FAULTS FOUND",
+        "health_ok": "OK",
+        "health_warn": "NOTE",
+        "health_fail": "FAULT",
+        "health_unknown": "NOT CHECKED",
+        "health_host": "Host",
+        "health_kernel": "Kernel",
+        "health_arch": "Architecture",
+        "health_time": "Captured",
     },
 }
 
@@ -735,6 +777,55 @@ def stress_section(stress: dict[str, Any], t: dict[str, str]) -> str:
 """
 
 
+def health_section(health: dict[str, Any], t: dict[str, str]) -> str:
+    """Function check: the machine's state as its own page.
+
+    Rendered from the JSON that ``health.py --json`` writes, so every row is
+    a value read from the host — nothing is retyped.
+    """
+    checks = health.get("checks", [])
+    if not checks:
+        return ""
+    statuses = {c.get("status") for c in checks}
+    if "fail" in statuses:
+        badge = f'<span class="tag bad">{esc(t["health_failed"])}</span>'
+    elif "warn" in statuses or "unknown" in statuses:
+        badge = f'<span class="tag warn">{esc(t["health_warned"])}</span>'
+    else:
+        badge = f'<span class="tag ok">{esc(t["health_passed"])}</span>'
+
+    labels = {"ok": t["health_ok"], "warn": t["health_warn"],
+              "fail": t["health_fail"], "unknown": t["health_unknown"]}
+    rows = []
+    for c in checks:
+        status = c.get("status", "unknown")
+        cls = status if status in ("ok", "warn", "bad") else "warn"
+        rows.append(
+            f'<tr><td>{esc(c.get("name"))}</td>'
+            f'<td>{esc(c.get("value"))}</td>'
+            f'<td><span class="tag {cls}">{esc(labels.get(status, status))}</span></td></tr>'
+        )
+
+    facts = [
+        f'{t["health_host"]} {health.get("hostname", "–")}',
+        f'{t["health_kernel"]} {health.get("kernel", "–")}',
+        f'{t["health_arch"]} {health.get("machine", "–")}',
+        f'{t["health_time"]} {pretty_date(health.get("timestamp", ""))}',
+    ]
+
+    return f"""
+<div class="pagebreak"></div>
+<h2>{esc(t['health'])}</h2>
+<div class="verdict">{badge} &nbsp; <span class="note">{esc(' · '.join(facts))}</span></div>
+<p class="note">{esc(t['health_note'])}</p>
+<table>
+  <tr><th>{esc(t['health_check'])}</th><th>{esc(t['health_value'])}</th>
+      <th>{esc(t['health_status'])}</th></tr>
+  {''.join(rows)}
+</table>
+"""
+
+
 def method_section(t: dict[str, str], lang: str) -> str:
     items = "".join(f"<li>{esc(x)}</li>" for x in METHOD[lang])
     return f'<h2>{esc(t["method"])}</h2><ul>{items}</ul>'
@@ -749,13 +840,16 @@ def sources_section(t: dict[str, str]) -> str:
 
 
 def render(report: dict[str, Any], meta: dict[str, str], lang: str,
-           stress: list[dict[str, Any]] | None = None) -> str:
+           stress: list[dict[str, Any]] | None = None,
+           health: list[dict[str, Any]] | None = None) -> str:
     t = STRINGS[lang]
     body = [
         cover(report, meta, t),
         host_section(report, t),
         summary_section(report, t),
     ]
+    for run in health or []:
+        body.append(health_section(run, t))
     for run in stress or []:
         body.append(stress_section(run, t))
     for gpu in report.get("gpus", []):
@@ -846,6 +940,10 @@ def main(argv: list[str] | None = None) -> int:
                         help="JSON written by gpu_stress.py --json; embeds the "
                              "burn-in numbers as a full-load proof page. "
                              "Repeatable (one page per run).")
+    parser.add_argument("--health", action="append", metavar="JSON",
+                        help="JSON written by health.py --json; embeds the "
+                             "machine state as a function-check page. "
+                             "Repeatable (one page per snapshot).")
     parser.add_argument("--lang", choices=sorted(STRINGS), default="de")
     parser.add_argument("--date", metavar="WHEN",
                         help="override the measurement date shown on the cover: "
@@ -875,7 +973,11 @@ def main(argv: list[str] | None = None) -> int:
     for path in args.stress or []:
         with open(path, encoding="utf-8") as fh:
             stress.append(json.load(fh))
-    document = render(report, meta, args.lang, stress)
+    health = []
+    for path in args.health or []:
+        with open(path, encoding="utf-8") as fh:
+            health.append(json.load(fh))
+    document = render(report, meta, args.lang, stress, health)
 
     out_pdf = os.path.abspath(args.out)
     html_path = os.path.splitext(out_pdf)[0] + ".html"

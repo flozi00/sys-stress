@@ -87,6 +87,24 @@ limit, sustained TFLOP/s and HBM bandwidth with its share of the datasheet
 peak, the node total and the acceptance criteria.  Repeatable — one page per
 run, so a multi-node delivery gets one proof page per node.
 
+### Function-check page
+
+`--health <json>` adds a **Funktionsprüfung** page: the machine state as its
+own page, read from the JSON that `health.py --json` writes.
+
+```bash
+python3 health.py --json health.json          # on the host (root for dmesg)
+python3 report.py results/bench-*.json -o report.pdf --health health.json
+```
+
+`health.py` is stdlib-only and needs no root for the GPU part; run it as root
+(or with `kernel.dmesg_restrict=0`) so the Xid check can read the kernel log.
+It reports driver + kernel module, ECC mode and error counters, retired pages,
+Xid errors, host-RAM EDAC counters, PCIe link, idle temperature, power limit
+and module budget, RAM and storage.  A check that cannot be evaluated is
+reported as `unknown` ("nicht geprüft") — never as passed.  Repeatable, one
+page per snapshot.
+
 ### Re-issuing a report with a different date
 
 The cover date is the measurement timestamp from the JSON.  `--date` overrides
