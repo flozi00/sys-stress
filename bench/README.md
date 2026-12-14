@@ -46,6 +46,28 @@ Optional environment variables:
 | `SYS_STRESS_PYTHON` | `~/bench-venv/bin/python` | interpreter on the target |
 | `SYS_STRESS_TORCH_INDEX` | `https://download.pytorch.org/whl/cu130` | wheel index for bootstrap |
 
+## Driver upgrade
+
+A kernel update can leave the GPU driver dead (the DKMS package is removed or
+never rebuilt for the new kernel) and the installed branch is often several
+releases behind what the archive offers.  `driver_upgrade.sh` picks the newest
+`nvidia-driver-<branch>-open` metapackage, prefers the prebuilt
+`linux-modules-nvidia-<branch>-open-<kernel>` package when the archive has one
+(seconds instead of a ~15 min DKMS build), and verifies the result:
+
+```bash
+export SYS_STRESS_HOST=user@host
+./driver_upgrade.sh                  # dry run: current driver, newest branch, apt plan
+./driver_upgrade.sh --apply          # install it
+./driver_upgrade.sh --branch 620 --apply
+```
+
+A loaded kernel module cannot be replaced in place while a display manager
+holds `nvidia_drm`, so the script says whether a reboot is required instead of
+pretending the upgrade is live.  Re-run `bootstrap_remote.sh` afterwards if the
+venv did not survive, and re-measure — numbers from a different driver branch
+are not comparable.
+
 ## PDF report
 
 `report.py` turns a JSON result into a fixed-layout document (A4) that can be
@@ -212,22 +234,22 @@ part number, different platform setting.
 
 ## Reference results
 
-Measured on a DGX Station (driver 595.99.02, torch 2.14.1+cu130, 72-core
-Neoverse-V2, 744 GiB RAM), `bench.py all` with defaults:
+Measured on a DGX Station (driver 620.73.04, torch 2.14.1+cu130, 72-core
+Neoverse-V2, 494 GiB RAM), `bench.py all` with defaults:
 
 | Metric | RTX PRO 6000 Max-Q (300 W) | GB300 (1300 W) |
 |--------|---------------------------:|---------------:|
-| HBM read | 1,638 GB/s (91 %) | 6,116 GB/s (79 %) |
+| HBM read | 1,638 GB/s (91 %) | 6,123 GB/s (79 %) |
 | HBM write | 1,636 GB/s (91 %) | 7,088 GB/s (92 %) |
-| HBM copy | 1,463 GB/s (82 %) | 6,436 GB/s (84 %) |
-| HBM triad | 1,517 GB/s (85 %) | 6,549 GB/s (85 %) |
+| HBM copy | 1,463 GB/s (82 %) | 6,410 GB/s (83 %) |
+| HBM triad | 1,517 GB/s (85 %) | 6,548 GB/s (85 %) |
 | fp32 GEMM | 50.4 TFLOP/s | 72.6 TFLOP/s (97 %) |
-| tf32 GEMM | 123.4 TFLOP/s | 797 TFLOP/s (73 %) |
-| bf16 GEMM | 264.0 TFLOP/s | 1,521 TFLOP/s (68 %) |
-| fp16 GEMM | 257.2 TFLOP/s | 1,433 TFLOP/s (64 %) |
-| fp8 GEMM | 504.7 TFLOP/s | 2,861 TFLOP/s (64 %) |
-| fp4 GEMM | 958.5 TFLOP/s (55 %) | 6,568 TFLOP/s (47 %) |
-| H2D (pinned) | 55.1 GB/s (PCIe 5.0 x16) | 388.5 GB/s (NVLink-C2C) |
+| tf32 GEMM | 123.4 TFLOP/s | 871 TFLOP/s (79 %) |
+| bf16 GEMM | 264.0 TFLOP/s | 1,716 TFLOP/s (76 %) |
+| fp16 GEMM | 257.2 TFLOP/s | 1,617 TFLOP/s (72 %) |
+| fp8 GEMM | 504.7 TFLOP/s | 3,230 TFLOP/s (72 %) |
+| fp4 GEMM | 958.5 TFLOP/s (55 %) | 7,366 TFLOP/s (53 %) |
+| H2D (pinned) | 55.1 GB/s (PCIe 5.0 x16) | 394.5 GB/s (NVLink-C2C) |
 | D2H (pinned) | 57.2 GB/s | 380.4 GB/s |
 | CPU triad | 203.7 GB/s (72 threads) | — |
 | CPU GEMM | 2,424 GFLOP/s | — |

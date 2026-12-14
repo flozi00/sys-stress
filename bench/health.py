@@ -173,7 +173,9 @@ def kernel_module() -> dict[str, Any]:
     rel = platform.release()
     path = f"/lib/modules/{rel}"
     found = []
-    for root, _dirs, files in os.walk(os.path.join(path, "kernel")):
+    # DKMS installs into updates/dkms, distro packages into kernel/<branch>-open;
+    # search the whole tree so neither layout produces a false warning.
+    for root, _dirs, files in os.walk(path):
         for f in files:
             if f.startswith("nvidia.ko"):
                 found.append(os.path.join(root, f))
