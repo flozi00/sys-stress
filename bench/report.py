@@ -719,10 +719,11 @@ def stress_section(stress: dict[str, Any], t: dict[str, str],
         )
     total_w = system.get("power_mean_w")
     total_limit = system.get("power_limit_w")
-    # A second card shares one module budget, so the sum of the GPU limits can
-    # be higher than what the platform actually allows.  Show the binding one.
-    if module_limit and total_limit and module_limit < total_limit:
-        total_limit = module_limit
+    # Denominator stays the sum of the GPU limits: every number in this table
+    # comes from the GPU power readings, and the platform's own module meter
+    # reads lower than that sum (it measures at a different point), so mixing
+    # the two bases would show a burn-in "over budget" that is not real.  The
+    # module budget is called out on the GPU pages and in the notes instead.
     total_pct = (100.0 * total_w / total_limit) if (total_w and total_limit) else 0.0
     power_rows.append(
         f'<tr class="total"><td>{esc(t["stress_system"])}</td>'
