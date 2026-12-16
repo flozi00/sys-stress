@@ -1468,6 +1468,24 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Disable the periodic full-system SMI snapshot.",
     )
+    parser.add_argument(
+        "--no-p2p",
+        action="store_true",
+        help="Skip the PCIe peer-to-peer stress phase that runs after the "
+        "burn on multi-GPU machines.",
+    )
+    parser.add_argument(
+        "--p2p-duration",
+        type=float,
+        default=60.0,
+        help="Seconds for the PCIe peer-to-peer stress phase (default 60).",
+    )
+    parser.add_argument(
+        "--p2p-buf-gib",
+        type=float,
+        default=4.0,
+        help="Buffer size per direction in GiB for the PCIe phase (default 4).",
+    )
     return parser
 
 
@@ -1545,6 +1563,7 @@ def _write_json(
     elapsed: float,
     cfg: "StressConfig",
     args,
+    p2p_result: dict | None = None,
 ) -> None:
     """Write the run summary as JSON — the machine-readable evidence that the
     PDF report embeds (``report.py --stress``)."""
@@ -1603,6 +1622,8 @@ def _write_json(
             "passed": not any(r.failed or r.errors for r in results.values()),
         },
     }
+    if p2p_result is not None:
+        payload["p2p"] = p2p_result
     with open(path, "w", encoding="utf-8") as fh:
         json.dump(payload, fh, indent=2)
     LOGGER.info("json summary        : %s", path)
@@ -1664,6 +1685,65 @@ def _report(
         return 1
     LOGGER.info("All GPUs passed the stress test.")
     return 0
+
+
+def _run_p2p_phase(args, devices: list[int], log_path: str) -> dict | None:
+    """Run the PCIe peer-to-peer stress phase after the burn.
+
+    Auto-detects the topology and stresses every GPU pair (full duplex,
+    verified every iteration) while the AER / kernel / BMC / link monitors
+    record evidence.  Skipped when fewer than two GPUs are selected or
+    --no-p2p is given.
+    """
+    if args.no_p2p or len(devices) < 2:
+        return None
+    try:
+        import p2p_stress
+    except ImportError:
+        sibling = os.path.join(
+            os.path.dirname(os.path.abspath(__file__)), "..", "p2p-stress"
+        )
+        if os.path.isdir(sibling):
+            sys.path.insert(0, sibling)
+            import p2p_stress
+        else:
+            LOGGER.warning("p2p_stress module not found — skipping PCIe phase")
+            return None
+
+    p2p_log = (
+        log_path[:-4] + "-p2p.log"
+        if log_path.endswith(".log")
+        else log_path + "-p2p.log"
+    )
+    LOGGER.info("=" * 72)
+    LOGGER.info(
+        "PCIe peer-to-peer stress phase: %d GPUs, %.0fs",
+        len(devices),
+        args.p2p_duration,
+    )
+    LOGGER.info("=" * 72)
+    try:
+        result = p2p_stress.run_p2p(
+            devices,
+            duration=args.p2p_duration,
+            buf_gib=args.p2p_buf_gib,
+            log_path=p2p_log,
+        )
+    except Exception as exc:  # pragma: no cover - hardware dependent
+        LOGGER.error("PCIe phase failed: %s", exc)
+        return {"error": str(exc)}
+
+    pairs = result.get("pairs", {})
+    gbps = max((p.get("gbps", 0.0) for p in pairs.values()), default=0.0)
+    LOGGER.info(
+        "PCIe phase done: %d iterations, %.1f GB/s, errors=%d, xid=%d, aer=%d",
+        result.get("iterations", 0),
+        gbps,
+        result.get("errors", 0),
+        result.get("xid_events", 0),
+        result.get("aer_events", 0),
+    )
+    return result
 
 
 def _run_workers(args, devices: list[int], log_path: str) -> int:
@@ -1783,7 +1863,14 @@ def _run_workers(args, devices: list[int], log_path: str) -> int:
     shutil.rmtree(tmpdir, ignore_errors=True)
 
     elapsed = time.time() - start
+    p2p_result = _run_p2p_phase(args, devices, log_path)
     code = _report(results, devices, elapsed, log_path, args.min_power_fraction)
+    if p2p_result and (
+        p2p_result.get("errors")
+        or p2p_result.get("xid_events")
+        or p2p_result.get("error")
+    ):
+        code = 1
     if args.json:
         cfg = StressConfig(
             duration=args.duration,
@@ -1800,7 +1887,7 @@ def _run_workers(args, devices: list[int], log_path: str) -> int:
             gemm_mix=args.gemm_mix,
             autotune_timeout=args.autotune_timeout,
         )
-        _write_json(args.json, results, devices, elapsed, cfg, args)
+        _write_json(args.json, results, devices, elapsed, cfg, args, p2p_result)
     return code
 
 
@@ -1918,8 +2005,15 @@ def main(argv: list[str] | None = None) -> int:
         return 1 if (result.failed or result.errors) else 0
 
     code = _report(results, devices, elapsed, log_path, args.min_power_fraction)
+    p2p_result = _run_p2p_phase(args, devices, log_path)
+    if p2p_result and (
+        p2p_result.get("errors")
+        or p2p_result.get("xid_events")
+        or p2p_result.get("error")
+    ):
+        code = 1
     if args.json:
-        _write_json(args.json, results, devices, elapsed, cfg, args)
+        _write_json(args.json, results, devices, elapsed, cfg, args, p2p_result)
     return code
 
 

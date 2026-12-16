@@ -44,5 +44,5 @@ sudo systemctl restart docker
 
 # Build the vendor neutral, Triton based GPU stress test image.
 # The same test also runs on AMD GPUs (see ../gpu-stress/Dockerfile.rocm).
-cd "$(dirname "$0")/../gpu-stress"
-docker build -f Dockerfile.nvidia -t gpu-stress .
+cd "$(dirname "$0")/.."
+docker build -f gpu-stress/Dockerfile.nvidia -t gpu-stress .

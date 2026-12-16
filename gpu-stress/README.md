@@ -30,6 +30,21 @@ iteration is compared against a reference checksum. Any mismatch (caused by
 overheating, an unstable overclock or faulty hardware) is counted and logged
 as an error, just like the classic `gpu_burn`.
 
+### Automatic PCIe peer-to-peer phase (multi-GPU)
+
+On a machine with two or more GPUs the burn is followed automatically by a
+PCIe peer-to-peer stress phase (`p2p-stress/p2p_stress.py`): full-duplex
+copies between every GPU pair, verified every iteration, while the PCIe AER
+registers, kernel Xid, BMC and link state are monitored.  No extra command is
+needed — `gpu_stress.py --duration 2h` runs it after the burn.
+
+It catches the failure mode a pure compute burn misses: a host that locks up
+or corrupts data under GPU↔GPU traffic (AER `RxErr`/`BadTLP`, Xid 95/154,
+hard power loss).  A data mismatch, an Xid or a BMC fault fails the run
+(exit code 1).  Disable with `--no-p2p`, tune with `--p2p-duration` (default
+60 s) and `--p2p-buf-gib` (default 4 GiB).  The phase is skipped when fewer
+than two GPUs are selected.
+
 ## Metrics explained
 
 | Metric | Unit | What it measures |
@@ -117,8 +132,7 @@ python3 gpu_stress.py --duration 2h --compute-backend helion
 ### NVIDIA
 
 ```bash
-cd gpu-stress
-docker build -f Dockerfile.nvidia -t gpu-stress .
+docker build -f gpu-stress/Dockerfile.nvidia -t gpu-stress .
 
 # stress all GPUs for 2 hours, writing logs to ./stress-logs
 docker run --rm --gpus all \
@@ -129,8 +143,7 @@ docker run --rm --gpus all \
 ### AMD
 
 ```bash
-cd gpu-stress
-docker build -f Dockerfile.rocm -t gpu-stress-rocm .
+docker build -f gpu-stress/Dockerfile.rocm -t gpu-stress-rocm .
 
 docker run --rm \
     --device=/dev/kfd --device=/dev/dri \
@@ -203,6 +216,9 @@ detected).
                         runs use one process per GPU because CUDA graph capture is not
                         thread-safe)
     --no-monitor        Disable the periodic full-system SMI snapshot
+    --no-p2p            Skip the automatic PCIe peer-to-peer phase (multi-GPU)
+    --p2p-duration      Seconds for the PCIe peer-to-peer phase (default: 60)
+    --p2p-buf-gib       Buffer size per direction in GiB for the PCIe phase (default: 4)
 ```
 
 ## All 8 GPUs of a DGX / HGX node

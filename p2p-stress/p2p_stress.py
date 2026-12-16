@@ -529,6 +529,69 @@ def phase_system(args, gpus: list[int]) -> dict:
 
 
 # --------------------------------------------------------------------------- #
+# Programmatic entry point (used by gpu_stress.py)
+# --------------------------------------------------------------------------- #
+def run_p2p(gpu_ids: list[int], duration: float, buf_gib: float = 4.0,
+            reserve_gib: float = 20.0, log_path: str | None = None,
+            monitors: bool = True) -> dict:
+    """Run the p2p phase programmatically and return the result dict.
+
+    Used by gpu_stress.py so every burn run also exercises the PCIe peer
+    path.  Starts the same monitors as the CLI and folds their counters into
+    the returned dict.
+    """
+    import argparse
+
+    if log_path:
+        set_log_path(log_path)
+    base = log_path or "p2p-stress.log"
+
+    gpus = detect_gpus()
+    by_index = {g["index"]: g for g in gpus}
+    devices: list[tuple[str, str]] = []
+    for i in gpu_ids:
+        g = by_index.get(i)
+        if g and g["bdf"]:
+            devices.append((f"gpu{i}", g["bdf"]))
+        if g and g["root_port"]:
+            devices.append((f"rp{i}", g["root_port"]))
+
+    mons: list = []
+    if monitors:
+        if devices:
+            m = AerMonitor(devices, base.replace(".log", "-aer.log"))
+            m.start()
+            mons.append(m)
+        m = KernelMonitor(base.replace(".log", "-kernel.log"))
+        m.start()
+        mons.append(m)
+        m = BmcMonitor(base.replace(".log", "-bmc.log"))
+        m.start()
+        mons.append(m)
+        m = LinkMonitor(devices, base.replace(".log", "-link.log"))
+        m.start()
+        mons.append(m)
+
+    ns = argparse.Namespace(reserve_gib=reserve_gib, buf_gib=buf_gib,
+                            iterations=0, duration=duration)
+    try:
+        result = phase_p2p(ns, list(gpu_ids))
+    finally:
+        for m in mons:
+            m.stop_event.set()
+        for m in mons:
+            m.join(timeout=3)
+
+    result["aer_events"] = sum(
+        getattr(m, "events", 0) for m in mons if isinstance(m, AerMonitor))
+    result["xid_events"] = sum(
+        getattr(m, "xid_events", 0) for m in mons if isinstance(m, KernelMonitor))
+    result["bmc_faults"] = sum(
+        getattr(m, "faults", 0) for m in mons if isinstance(m, BmcMonitor))
+    return result
+
+
+# --------------------------------------------------------------------------- #
 # Main
 # --------------------------------------------------------------------------- #
 def main(argv: list[str] | None = None) -> int:

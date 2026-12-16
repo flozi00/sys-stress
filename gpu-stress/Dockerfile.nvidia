@@ -1,9 +1,13 @@
 # Triton GPU stress test - NVIDIA / CUDA image.
 # The NGC PyTorch image already ships a matching CUDA enabled PyTorch + Triton.
+#
+# Build from the repository root (the p2p-stress module is copied in too):
+#   docker build -f gpu-stress/Dockerfile.nvidia -t gpu-stress .
 FROM nvcr.io/nvidia/pytorch:26.01-py3
 
 WORKDIR /workspace/gpu-stress
-COPY gpu_stress.py .
+COPY gpu-stress/gpu_stress.py .
+COPY p2p-stress/p2p_stress.py .
 
 ENTRYPOINT ["python3", "gpu_stress.py"]
 CMD ["--duration", "120"]

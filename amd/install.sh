@@ -84,8 +84,8 @@ systemctl enable --now docker
 # --- Build the gpu-stress ROCm image --------------------------------------
 # The same Triton-based stress test runs on AMD GPUs via the ROCm PyTorch
 # image which already bundles a matching ROCm-enabled PyTorch + Triton.
-cd "$(dirname "$0")/../gpu-stress"
-docker build -f Dockerfile.rocm -t gpu-stress-rocm .
+cd "$(dirname "$0")/.."
+docker build -f gpu-stress/Dockerfile.rocm -t gpu-stress-rocm .
 
 echo "=== AMD install complete ==="
 echo "Reboot if the amdgpu driver was already loaded, then run:"
