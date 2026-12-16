@@ -60,6 +60,22 @@ triad), GEMM peak per precision (fp32, tf32, bf16, fp16, fp8, fp4), host↔devic
 bandwidth (NVLink-C2C or PCIe), P2P copies, CPU STREAM, and the power/clock
 point each number was measured at.
 
+### PCIe / interconnect stress test
+
+[`p2p-stress/`](p2p-stress/README.md) auto-detects the GPU topology and
+stresses every data path that can fail: peer-to-peer copies between every GPU
+pair, the host-staged control path, local HBM, NCCL all_reduce, and a combined
+system load.  It verifies the data every iteration and records the PCIe AER
+registers, kernel Xid and BMC state while it runs — built from a real field
+case where two H200 NVL cards locked up the host under PCIe P2P traffic.
+
+```bash
+export SYS_STRESS_HOST=user@host   # never committed
+cd p2p-stress
+./run_remote.sh p2p --duration 600
+./run_remote.sh all --duration 300
+```
+
 ```bash
 export SYS_STRESS_HOST=user@host   # never committed
 cd bench
