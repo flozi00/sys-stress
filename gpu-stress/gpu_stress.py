@@ -291,15 +291,19 @@ def _read_int(path: str) -> int | None:
 
 
 def _bdf_from_location(location_id: str) -> str:
-    """Decode a KFD ``location_id`` into a PCI BDF (domain:bus:dev.fn)."""
+    """Decode a KFD ``location_id`` into a PCI BDF (domain:bus:dev.fn).
+
+    KFD packs it as ``domain << 32 | bus << 8 | dev << 3 | fn`` (the classic
+    PCI "location id" layout, not the config-space address layout).
+    """
     try:
         loc = int(location_id, 0)
     except ValueError:
         return ""
     return "%04x:%02x:%02x.%x" % (
         (loc >> 32) & 0xFFFF,
-        (loc >> 16) & 0xFF,
-        (loc >> 8) & 0x1F,
+        (loc >> 8) & 0xFF,
+        (loc >> 3) & 0x1F,
         loc & 0x7,
     )
 
@@ -307,8 +311,8 @@ def _bdf_from_location(location_id: str) -> str:
 def amd_sysfs_devices() -> list[dict]:
     """Per-GPU sysfs paths for AMD GPUs, in HIP / torch device order.
 
-    HIP enumerates devices in KFD topology node order (the CPU node has
-    ``gpu_id 0`` and is skipped), so the n-th GPU node is torch device n.
+    HIP enumerates devices in KFD topology node order (CPU nodes have
+    ``simd_count 0`` and are skipped), so the n-th GPU node is torch device n.
     Each node's ``drm_render_minor`` points at /sys/class/drm/renderD<minor>,
     whose ``device`` symlink is the PCI device that carries the hwmon
     directory (power, temperature, clocks) and the amdgpu busy attributes.
@@ -324,7 +328,8 @@ def amd_sysfs_devices() -> list[dict]:
         for line in _read_text(os.path.join(base, name, "properties")).splitlines():
             key, _, value = line.partition(" ")
             props[key] = value.strip()
-        if props.get("gpu_id", "0") in ("", "0"):
+        # CPU nodes have simd_count 0; every GPU (or XCP partition) has > 0.
+        if int(props.get("simd_count", "0") or 0) <= 0:
             continue
         nodes.append((int(name), props))
     nodes.sort(key=lambda item: item[0])

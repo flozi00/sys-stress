@@ -146,7 +146,7 @@ for tag in tags:
         continue
     if best is None or version > best[0]:
         best = (version, tag)
-print(best[1] if best else "")
+print("rocm/pytorch:" + best[1] if best else "")
 PY
 )"
 fi

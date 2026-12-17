@@ -71,8 +71,8 @@ def _run(cmd: list[str], timeout: float = 5.0) -> str:
 def _kfd_gpu_nodes() -> list[dict]:
     """AMD GPUs in HIP device order from the KFD topology.
 
-    HIP enumerates devices in KFD topology node order (the CPU node has
-    ``gpu_id 0`` and is skipped), so the n-th GPU node is torch device n.
+    HIP enumerates devices in KFD topology node order (CPU nodes have
+    ``simd_count 0`` and are skipped), so the n-th GPU node is torch device n.
     ``location_id`` packs domain:bus:dev.fn and ``unique_id`` is the card's
     serial number.
     """
@@ -91,7 +91,11 @@ def _kfd_gpu_nodes() -> list[dict]:
                     props[key] = value.strip()
         except OSError:
             continue
-        if props.get("gpu_id", "0") in ("", "0"):
+        # CPU nodes have simd_count 0; every GPU (or XCP partition) has > 0.
+        try:
+            if int(props.get("simd_count", "0") or 0) <= 0:
+                continue
+        except ValueError:
             continue
         nodes.append((int(name), props))
     nodes.sort(key=lambda item: item[0])
@@ -103,7 +107,7 @@ def _kfd_gpu_nodes() -> list[dict]:
         except ValueError:
             loc = 0
         bdf = "%04x:%02x:%02x.%x" % (
-            (loc >> 32) & 0xFFFF, (loc >> 16) & 0xFF, (loc >> 8) & 0x1F, loc & 0x7
+            (loc >> 32) & 0xFFFF, (loc >> 8) & 0xFF, (loc >> 3) & 0x1F, loc & 0x7
         )
         out.append({"index": index, "bdf": bdf,
                     "serial": props.get("unique_id", "")})
