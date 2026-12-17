@@ -204,8 +204,33 @@ def is_xgmi(topology: str) -> bool:
 # --------------------------------------------------------------------------- #
 # Monitors — run in background threads while a phase is active
 # --------------------------------------------------------------------------- #
+_PCIE_UE_BITS: dict[int, str] = {
+    4: "DLP", 5: "SurpriseDown", 12: "PoisonedTLP", 13: "FlowCtl",
+    14: "CplTimeout", 15: "CplAbort", 16: "UnxCpl", 17: "RxOverflow",
+    18: "MalfTLP", 19: "ECRC", 20: "UnsupReq", 21: "ACSViolation",
+    22: "Internal", 26: "PoisonTLPBlocked",
+}
+
+
+def _decode_ue(ue: str) -> str:
+    """Human readable names of the set bits in an AER UE status hex value."""
+    try:
+        value = int(ue, 16)
+    except ValueError:
+        return ""
+    names = [name for bit, name in _PCIE_UE_BITS.items() if value & (1 << bit)]
+    return "+".join(names)
+
+
 class AerMonitor(threading.Thread):
-    """Poll the PCIe AER status registers of every GPU and its root port."""
+    """Poll the PCIe AER status registers of every GPU and its root port.
+
+    Root ports frequently carry stale status bits from before the test (nobody
+    clears them, and a card that dropped off the bus leaves Surprise Down /
+    Completer Abort latched).  Those are logged once as the baseline and do
+    NOT count as events — only a *change* against the previous sample does,
+    so the event counter means "an error happened while we were running".
+    """
 
     def __init__(self, devices: list[tuple[str, str]], log_path: str,
                  interval: float = 1.0):
@@ -218,6 +243,7 @@ class AerMonitor(threading.Thread):
 
     def run(self) -> None:
         f = open(self.log_path, "a", buffering=1)
+        last: dict[str, tuple[str, str, str]] = {}
         while not self.stop_event.is_set():
             ts = time.strftime("%Y-%m-%dT%H:%M:%S")
             parts = [ts]
@@ -229,11 +255,26 @@ class AerMonitor(threading.Thread):
                     ).stdout.split()
                     if len(out) >= 3:
                         ue, ce, sv = out[0], out[1], out[2]
-                        parts.append(f"{label} UE={ue} CE={ce} SV={sv}")
-                        if ue != "00000000" or ce != "00000000":
+                        prev = last.get(label)
+                        if prev is None:
+                            note = _decode_ue(ue)
+                            parts.append(
+                                f"{label} baseline UE={ue} CE={ce} SV={sv}"
+                                + (f" ({note})" if note else ""))
+                        elif (ue, ce, sv) != prev:
                             self.events += 1
+                            note = _decode_ue(ue) if ue != prev[0] else _decode_ue(ce)
+                            parts.append(
+                                f"{label} NEW EVENT UE={ue} CE={ce} SV={sv}"
+                                + (f" ({note})" if note else ""))
+                        else:
+                            parts.append(f"{label} UE={ue} CE={ce} SV={sv}")
+                        last[label] = (ue, ce, sv)
                     else:
                         parts.append(f"{label} DEAD")
+                        if last.get(label) != ("DEAD", "", ""):
+                            self.events += 1
+                        last[label] = ("DEAD", "", "")
                 except Exception:
                     parts.append(f"{label} ERR")
             f.write("  ".join(parts) + "\n")
