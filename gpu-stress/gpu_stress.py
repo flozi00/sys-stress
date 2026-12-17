@@ -352,6 +352,13 @@ def amd_sysfs_devices() -> list[dict]:
                 "index": index,
                 "bdf": _bdf_from_location(props.get("location_id", "0")),
                 "unique_id": props.get("unique_id", ""),
+                "pci_id": (
+                    "%s:%s" % (
+                        _read_text(os.path.join(device_dir, "vendor")).replace("0x", ""),
+                        _read_text(os.path.join(device_dir, "device")).replace("0x", ""),
+                    )
+                    if device_dir else ""
+                ),
                 "device_dir": device_dir,
                 "hwmon_dir": hwmon_dir,
             }
@@ -512,6 +519,36 @@ def hbm_peak_gbs(name: str) -> float:
         if key.lower() in name.lower():
             return value
     return 0.0
+
+
+# PCI vendor:device -> datasheet HBM bandwidth.  ROCm reports a generic
+# "AMD Radeon Graphics" name for several Instinct parts, so the marketing-name
+# lookup above misses; the PCI id is always readable from sysfs.
+PCI_HBM_PEAK_GBS: dict[str, float] = {
+    "1002:75a8": 4000.0,  # Instinct MI350P
+    "1002:75a0": 8000.0,  # Instinct MI350X
+    "1002:75a3": 8000.0,  # Instinct MI355X
+    "1002:74a1": 5300.0,  # Instinct MI300X
+    "1002:74a0": 5300.0,  # Instinct MI300A
+    "1002:74a5": 6000.0,  # Instinct MI325X
+    "1002:7408": 3276.0,  # Instinct MI250X
+    "1002:740c": 3276.0,  # Instinct MI250X / MI250
+    "1002:740f": 1638.0,  # Instinct MI210
+    "1002:7551": 640.0,   # Radeon AI PRO R9700
+}
+
+
+def hbm_peak_for_pci(pci_id: str) -> float:
+    """Datasheet HBM bandwidth for a ``vendor:device`` PCI id, else 0.0."""
+    return PCI_HBM_PEAK_GBS.get(pci_id.lower(), 0.0)
+
+
+def _pci_id_for_device(index: int) -> str:
+    """``vendor:device`` of GPU ``index`` from the amdgpu sysfs tree."""
+    for dev in amd_sysfs_devices():
+        if dev.get("index") == index:
+            return dev.get("pci_id", "")
+    return ""
 
 
 class PowerSampler(threading.Thread):
@@ -1391,6 +1428,8 @@ def _apply_power_summary(result: GpuResult, sampler: PowerSampler) -> None:
     result.util_pct = summary["util_pct"]
     try:
         result.hbm_peak_gbs = hbm_peak_gbs(torch.cuda.get_device_name(result.device))
+        if result.hbm_peak_gbs <= 0:
+            result.hbm_peak_gbs = hbm_peak_for_pci(_pci_id_for_device(result.device))
     except Exception:  # pragma: no cover - context may be broken after a crash
         result.hbm_peak_gbs = 0.0
 
@@ -1791,9 +1830,15 @@ def _pump_worker_output(proc: subprocess.Popen, device: int) -> None:
     if proc.stdout is None:  # pragma: no cover - defensive
         return
     levels = {"INFO": logging.INFO, "WARNING": logging.WARNING, "ERROR": logging.ERROR}
+    # hipBLASLt's python front-end logs a "Latency not found ..." INFO line for
+    # every tile shape it has no tuning entry for; on ROCm that floods the log
+    # during the fp8 autotune.  Drop it, keep everything else.
+    noisy = ("Latency not found for MI_M=",)
     for raw in proc.stdout:
         line = raw.rstrip()
         if not line:
+            continue
+        if any(n in line for n in noisy):
             continue
         level_name, _, message = line.partition(" ")
         LOGGER.log(levels.get(level_name, logging.INFO), "%s", message.strip() or line)

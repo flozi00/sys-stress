@@ -160,7 +160,7 @@ docker build -f gpu-stress/Dockerfile.rocm --build-arg ROCM_IMAGE="${ROCM_IMAGE}
 echo "=== AMD install complete (ROCm ${ROCM_VERSION}, amdgpu ${AMDGPU_VERSION}) ==="
 echo "Reboot if the amdgpu driver was already loaded, then run:"
 echo "  docker run --rm --privileged --device=/dev/kfd --device=/dev/dri \\"
-echo "    --security-opt seccomp=unconfined --group-add video --group-add render \\"
+echo "    --security-opt seccomp=unconfined --group-add video \\"
 echo "    -v \"\$PWD/stress-logs:/workspace/gpu-stress/stress-logs\" \\"
 echo "    gpu-stress-rocm --duration 2h"
 echo "(--privileged enables the PCIe AER + kernel log monitors; without it the"

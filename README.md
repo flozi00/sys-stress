@@ -28,7 +28,7 @@
    in-tree driver — `Fatal error during GPU init` on MI350P with a 6.8 kernel —
    usually comes up without a reboot).
 4. `rocm-smi` (or `amd-smi monitor`)
-5. `docker run --rm --privileged --device=/dev/kfd --device=/dev/dri --security-opt seccomp=unconfined --group-add video --group-add render -v "$PWD/stress-logs:/workspace/gpu-stress/stress-logs" gpu-stress-rocm --duration 2h`
+5. `docker run --rm --privileged --device=/dev/kfd --device=/dev/dri --security-opt seccomp=unconfined --group-add video -v "$PWD/stress-logs:/workspace/gpu-stress/stress-logs" gpu-stress-rocm --duration 2h`
 
 `--privileged` is what enables the PCIe AER (`setpci`) and kernel-log monitors
 of the PCIe phase; without it the burn and the peer-to-peer copies still run,
