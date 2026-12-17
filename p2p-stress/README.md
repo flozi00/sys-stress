@@ -28,8 +28,11 @@ harness tells them apart.
 ## Auto-detection
 
 * GPU count, name, serial, PCI bus ID and root port from `torch` + `nvidia-smi`
-  + `/sys/bus/pci/devices`.
-* Topology from `nvidia-smi topo -m` (NVLink vs PCIe / `NODE`).
+  (NVIDIA) or the KFD topology in `/sys/class/kfd` (AMD) + `/sys/bus/pci/devices`.
+* Topology from `nvidia-smi topo -m` (NVLink vs PCIe / `NODE`), `amd-smi topo`
+  / `rocm-smi --showtopo` (xGMI vs PCIe), or a sysfs PCIe summary as fallback.
+* Peer-access capability (`torch.cuda.can_device_access_peer`) is logged per
+  pair, so a slow result can be told apart from a host-staged copy.
 * With fewer than 2 GPUs the P2P phases are skipped with a clear message
   (exit code 2); `single` still runs.
 
@@ -40,11 +43,13 @@ While a phase runs, background threads record:
 | Monitor | Source | What it catches |
 |---------|--------|-----------------|
 | **AER** | `setpci -s <bdf> 1bc.l 1c8.l 1c4.l` at 1 Hz | corrected/uncorrected PCIe errors on every GPU and root port |
-| **Kernel** | `journalctl -k -f` | `NVRM: Xid`, `AER: aer_status` |
+| **Kernel** | `journalctl -k -f` (or `dmesg -w`) | `NVRM: Xid`, amdgpu GPU resets / ring timeouts / page faults, `AER: aer_status` |
 | **BMC** | `ipmitool sdr` every 2 s | power, temperature, PSU faults |
-| **Link** | `lspci -vv` every 5 s | link speed/width, replay counters |
+| **Link** | `lspci -vv` every 5 s | link speed/width, replay counters, amdgpu `pcie_bw` / busy % |
 
 Every log line is `fsync`'ed, so the last record survives a hard power loss.
+The AER and kernel monitors need root on the host (or `--privileged` inside a
+container); without it they log that they are blind instead of failing.
 
 ## Quick start
 

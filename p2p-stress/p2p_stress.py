@@ -23,6 +23,7 @@ import argparse
 import json
 import os
 import re
+import shutil
 import socket
 import subprocess
 import sys
@@ -67,26 +68,70 @@ def _run(cmd: list[str], timeout: float = 5.0) -> str:
         return ""
 
 
+def _kfd_gpu_nodes() -> list[dict]:
+    """AMD GPUs in HIP device order from the KFD topology.
+
+    HIP enumerates devices in KFD topology node order (the CPU node has
+    ``gpu_id 0`` and is skipped), so the n-th GPU node is torch device n.
+    ``location_id`` packs domain:bus:dev.fn and ``unique_id`` is the card's
+    serial number.
+    """
+    base = "/sys/class/kfd/kfd/topology/nodes"
+    if not os.path.isdir(base):
+        return []
+    nodes: list[tuple[int, dict]] = []
+    for name in os.listdir(base):
+        if not name.isdigit():
+            continue
+        props: dict[str, str] = {}
+        try:
+            with open(os.path.join(base, name, "properties")) as fh:
+                for line in fh:
+                    key, _, value = line.partition(" ")
+                    props[key] = value.strip()
+        except OSError:
+            continue
+        if props.get("gpu_id", "0") in ("", "0"):
+            continue
+        nodes.append((int(name), props))
+    nodes.sort(key=lambda item: item[0])
+
+    out = []
+    for index, (_, props) in enumerate(nodes):
+        try:
+            loc = int(props.get("location_id", "0"), 0)
+        except ValueError:
+            loc = 0
+        bdf = "%04x:%02x:%02x.%x" % (
+            (loc >> 32) & 0xFFFF, (loc >> 16) & 0xFF, (loc >> 8) & 0x1F, loc & 0x7
+        )
+        out.append({"index": index, "bdf": bdf,
+                    "serial": props.get("unique_id", "")})
+    return out
+
+
 def detect_gpus() -> list[dict]:
     """Return one dict per visible GPU: index, name, serial, bdf, root_port."""
     import torch
 
     n = torch.cuda.device_count()
+    vendor = "AMD" if getattr(torch.version, "hip", None) else "NVIDIA"
+    smi: dict[int, tuple[str, str]] = {}
+    if vendor == "NVIDIA":
+        out = _run(["nvidia-smi", "--query-gpu=index,serial,pci.bus_id",
+                    "--format=csv,noheader,nounits"])
+        for line in out.splitlines():
+            parts = [p.strip() for p in line.split(",")]
+            if len(parts) >= 3 and parts[0].isdigit():
+                smi[int(parts[0])] = (parts[1], parts[2])
+    else:
+        for node in _kfd_gpu_nodes():
+            smi[node["index"]] = (node["serial"], node["bdf"])
+
     gpus = []
     for i in range(n):
         name = torch.cuda.get_device_name(i)
-        bdf = ""
-        serial = ""
-        try:
-            out = _run(["nvidia-smi", "--query-gpu=index,serial,pci.bus_id",
-                        "--format=csv,noheader,nounits"])
-            for line in out.splitlines():
-                parts = [p.strip() for p in line.split(",")]
-                if len(parts) >= 3 and parts[0] == str(i):
-                    serial, bdf = parts[1], parts[2]
-                    break
-        except Exception:
-            pass
+        serial, bdf = smi.get(i, ("", ""))
         # nvidia-smi reports 00000000:01:00.0 — normalise to 01:00.0
         bdf = bdf.split(":")[-2] + ":" + bdf.split(":")[-1] if bdf.count(":") >= 2 else bdf
         bdf = bdf.lower()
@@ -103,14 +148,53 @@ def detect_gpus() -> list[dict]:
     return gpus
 
 
+def _pcie_topology() -> str:
+    """Vendor neutral PCIe topology summary straight from sysfs."""
+    lines = []
+    for g in detect_gpus():
+        bdf = g["bdf"]
+        if not bdf:
+            continue
+        dev = f"/sys/bus/pci/devices/0000:{bdf}"
+
+        def rd(attr: str) -> str:
+            try:
+                with open(os.path.join(dev, attr)) as fh:
+                    return fh.read().strip()
+            except OSError:
+                return "?"
+
+        lines.append(
+            "GPU%d %s  link=%s x%s (max %s x%s)  numa=%s  root_port=%s"
+            % (g["index"], bdf, rd("current_link_speed"), rd("current_link_width"),
+               rd("max_link_speed"), rd("max_link_width"), rd("numa_node"),
+               g["root_port"])
+        )
+    return "\n".join(lines)
+
+
 def detect_topology() -> str:
-    """nvidia-smi topo -m output (NVLink vs PCIe / NODE)."""
-    return _run(["nvidia-smi", "topo", "-m"], timeout=10.0)
+    """Topology matrix: nvidia-smi on NVIDIA, amd-smi/rocm-smi on AMD, sysfs."""
+    if shutil.which("nvidia-smi"):
+        out = _run(["nvidia-smi", "topo", "-m"], timeout=10.0)
+        if out:
+            return out
+    for cmd in (["amd-smi", "topo"], ["rocm-smi", "--showtopo"]):
+        if shutil.which(cmd[0]):
+            out = _run(cmd, timeout=20.0)
+            if out:
+                return out
+    return _pcie_topology()
 
 
 def is_nvlink(topology: str) -> bool:
     """True when the topology matrix shows NVLink between GPUs."""
     return bool(re.search(r"\bNV\d+\b", topology))
+
+
+def is_xgmi(topology: str) -> bool:
+    """True when the topology shows AMD xGMI (Infinity Fabric) links."""
+    return bool(re.search(r"\bXGMI\b|hive", topology, re.IGNORECASE))
 
 
 # --------------------------------------------------------------------------- #
@@ -155,38 +239,79 @@ class AerMonitor(threading.Thread):
         f.close()
 
 
+_NVIDIA_EVENT_RE = re.compile(r"NVRM: Xid")
+_AER_EVENT_RE = re.compile(r"AER: aer_status")
+# amdgpu / KFD errors that mean a card or its PCIe link misbehaved under load:
+# GPU resets, ring timeouts, page faults, RAS/MES/SMU failures, device loss.
+_AMD_EVENT_RE = re.compile(
+    r"amdgpu.*(GPU reset|ring .*timeout|timed out|page fault|PROTECTION_FAULT|"
+    r"\[gfxhub|\[mmhub|IH ring|Fatal error|device lost|GPU hang|failed to|"
+    r"RAS.*(error|fault)|MES.*(fail|error|timeout)|SMU.*(fail|error|timeout))"
+    r"|kfd.*(fail|error|reset|timeout)",
+    re.IGNORECASE,
+)
+
+
 class KernelMonitor(threading.Thread):
-    """Stream the kernel log and count Xid / AER lines."""
+    """Stream the kernel log and count GPU / AER error lines.
+
+    NVIDIA reports faults as ``NVRM: Xid``; AMD reports them as amdgpu GPU
+    resets, ring timeouts and page faults.  Both are counted in
+    ``gpu_events`` (``xid_events`` stays NVIDIA-only for compatibility).
+    """
 
     def __init__(self, log_path: str):
         super().__init__(daemon=True)
         self.log_path = log_path
         self.stop_event = threading.Event()
         self.xid_events = 0
+        self.gpu_events = 0
         self.aer_events = 0
+
+    def _open_stream(self) -> subprocess.Popen | None:
+        """Start a follow-mode kernel log stream (journald, else dmesg -w)."""
+        candidates = [
+            ["journalctl", "-k", "-f", "-o", "short-precise", "--no-pager"],
+            ["dmesg", "-w", "--time-format", "iso"],
+        ]
+        for cmd in candidates:
+            if not shutil.which(cmd[0]):
+                continue
+            try:
+                proc = subprocess.Popen(
+                    cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
+                )
+            except Exception:
+                continue
+            # A container without CAP_SYSLOG / journal access exits at once.
+            time.sleep(0.5)
+            if proc.poll() is None:
+                return proc
+            proc.terminate()
+        return None
 
     def run(self) -> None:
         f = open(self.log_path, "a", buffering=1)
-        try:
-            proc = subprocess.Popen(
-                ["journalctl", "-k", "-f", "-o", "short-precise", "--no-pager"],
-                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
-            )
-        except Exception:
+        proc = self._open_stream()
+        if proc is None or proc.stdout is None:
+            f.write("# kernel monitor unavailable (needs journald or "
+                    "CAP_SYSLOG; run the container with --privileged)\n")
             f.close()
             return
         try:
-            if proc.stdout is None:
-                f.close()
-                return
             for line in proc.stdout:
                 if self.stop_event.is_set():
                     break
-                if "NVRM: Xid" in line:
+                nvidia = bool(_NVIDIA_EVENT_RE.search(line))
+                amd = bool(_AMD_EVENT_RE.search(line))
+                aer = bool(_AER_EVENT_RE.search(line))
+                if nvidia:
                     self.xid_events += 1
-                if "AER: aer_status" in line:
+                if nvidia or amd:
+                    self.gpu_events += 1
+                if aer:
                     self.aer_events += 1
-                if "NVRM: Xid" in line or "AER: aer_status" in line:
+                if nvidia or amd or aer:
                     f.write(line)
                     f.flush()
                     os.fsync(f.fileno())
@@ -246,10 +371,20 @@ class LinkMonitor(threading.Thread):
                 for line in out.splitlines():
                     if any(k in line for k in ("LnkSta:", "CESta:", "UESta:", "DpcSta:")):
                         f.write(f"{label} {line.strip()}\n")
-            out = _run(["nvidia-smi", "-q"], timeout=5.0)
-            for line in out.splitlines():
-                if "Replays Since Reset" in line:
-                    f.write(line.strip() + "\n")
+                # amdgpu exposes the estimated PCIe bandwidth and the GPU /
+                # memory busy percentages per device in sysfs.
+                dev = f"/sys/bus/pci/devices/0000:{bdf}"
+                for attr in ("pcie_bw", "gpu_busy_percent", "mem_busy_percent"):
+                    try:
+                        with open(os.path.join(dev, attr)) as fh:
+                            f.write(f"{label} {attr}={fh.read().strip()}\n")
+                    except OSError:
+                        pass
+            if shutil.which("nvidia-smi"):
+                out = _run(["nvidia-smi", "-q"], timeout=5.0)
+                for line in out.splitlines():
+                    if "Replays Since Reset" in line:
+                        f.write(line.strip() + "\n")
             f.flush()
             os.fsync(f.fileno())
             time.sleep(self.interval)
@@ -317,6 +452,17 @@ def phase_p2p(args, gpus: list[int]) -> dict:
     pairs = [(a, b) for idx, a in enumerate(gpus) for b in gpus[idx + 1:]]
     log("pairs: %s" % pairs)
 
+    # Peer access (P2P over PCIe / xGMI) is what makes the copy a real
+    # GPU-to-GPU transfer instead of a host-staged one.  Report it so a
+    # "slow" result can be told apart from a broken link.
+    peer_access: dict[str, bool | None] = {}
+    for a, b in pairs:
+        try:
+            peer_access[f"{a}->{b}"] = bool(torch.cuda.can_device_access_peer(a, b))
+        except Exception:
+            peer_access[f"{a}->{b}"] = None
+    log("peer access: %s" % peer_access)
+
     it = 0
     t_begin = time.time()
     errors = 0
@@ -349,7 +495,7 @@ def phase_p2p(args, gpus: list[int]) -> dict:
     dur = time.time() - t_begin
     log("=== PHASE p2p done: %d iterations in %.1fs, errors=%d ===" % (it, dur, errors))
     return {"iterations": it, "duration_s": round(dur, 1),
-            "errors": errors, "pairs": pair_stats}
+            "errors": errors, "pairs": pair_stats, "peer_access": peer_access}
 
 
 def phase_host(args, gpus: list[int]) -> dict:
@@ -586,6 +732,8 @@ def run_p2p(gpu_ids: list[int], duration: float, buf_gib: float = 4.0,
         getattr(m, "events", 0) for m in mons if isinstance(m, AerMonitor))
     result["xid_events"] = sum(
         getattr(m, "xid_events", 0) for m in mons if isinstance(m, KernelMonitor))
+    result["gpu_events"] = sum(
+        getattr(m, "gpu_events", 0) for m in mons if isinstance(m, KernelMonitor))
     result["bmc_faults"] = sum(
         getattr(m, "faults", 0) for m in mons if isinstance(m, BmcMonitor))
     return result
@@ -632,8 +780,9 @@ def main(argv: list[str] | None = None) -> int:
     log("=" * 70)
     log("start mode=%s reserve=%.1fGiB buf=%.1fGiB iters=%d duration=%.0fs"
         % (args.mode, args.reserve_gib, args.buf_gib, args.iterations, args.duration))
-    log("torch=%s cuda=%s devices=%d"
-        % (torch.__version__, torch.version.cuda, torch.cuda.device_count()))
+    log("torch=%s cuda=%s hip=%s devices=%d"
+        % (torch.__version__, torch.version.cuda, torch.version.hip,
+           torch.cuda.device_count()))
 
     gpus = detect_gpus()
     for g in gpus:
@@ -704,25 +853,30 @@ def main(argv: list[str] | None = None) -> int:
     # Collect monitor results
     aer_events = sum(getattr(m, "events", 0) for m in monitors if isinstance(m, AerMonitor))
     xid_events = sum(getattr(m, "xid_events", 0) for m in monitors if isinstance(m, KernelMonitor))
+    gpu_events = sum(getattr(m, "gpu_events", 0) for m in monitors if isinstance(m, KernelMonitor))
     bmc_faults = sum(getattr(m, "faults", 0) for m in monitors if isinstance(m, BmcMonitor))
 
     errors = sum(p.get("errors", 0) for p in phases.values())
-    if errors or xid_events or bmc_faults:
+    if errors or xid_events or gpu_events or bmc_faults:
         rc = 1
 
     summary = {
         "timestamp": time.strftime("%Y-%m-%dT%H:%M:%S"),
         "hostname": socket.gethostname(),
+        "vendor": "AMD" if torch.version.hip else "NVIDIA",
         "torch": torch.__version__,
         "cuda": torch.version.cuda,
+        "hip": torch.version.hip,
         "gpu_count": n,
         "gpus": gpus,
         "topology": topo,
         "nvlink": is_nvlink(topo),
+        "xgmi": is_xgmi(topo),
         "phases": phases,
         "monitors": {
             "aer_events": aer_events,
             "xid_events": xid_events,
+            "gpu_events": gpu_events,
             "bmc_faults": bmc_faults,
         },
         "pass": rc == 0,
@@ -732,8 +886,8 @@ def main(argv: list[str] | None = None) -> int:
             json.dump(summary, f, indent=2)
         log("wrote %s" % args.json)
 
-    log("=== SUMMARY: pass=%s errors=%d xid=%d aer=%d bmc_faults=%d ==="
-        % (rc == 0, errors, xid_events, aer_events, bmc_faults))
+    log("=== SUMMARY: pass=%s errors=%d xid=%d gpu_events=%d aer=%d bmc_faults=%d ==="
+        % (rc == 0, errors, xid_events, gpu_events, aer_events, bmc_faults))
     return rc
 
 

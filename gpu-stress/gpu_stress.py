@@ -240,6 +240,15 @@ def detect_vendor() -> str:
     return "Unknown"
 
 
+def _power_sampling_backend() -> str:
+    """Which telemetry source the PowerSampler will use on this host."""
+    if _NVML_AVAILABLE:
+        return "NVML"
+    if amd_sysfs_devices():
+        return "amdgpu sysfs"
+    return "unavailable"
+
+
 def _smi_command() -> list[str] | None:
     """Return an SMI command (as argv list) able to emit a CSV line per GPU."""
     if shutil.which("nvidia-smi"):
@@ -249,24 +258,219 @@ def _smi_command() -> list[str] | None:
             "power.draw,temperature.gpu,clocks.sm",
             "--format=csv,noheader,nounits",
         ]
+    if shutil.which("amd-smi"):
+        return ["amd-smi", "monitor"]
     if shutil.which("rocm-smi"):
-        return ["rocm-smi", "--showuse", "--showtemp", "--showpower", "--csv"]
+        return [
+            "rocm-smi",
+            "--showuse",
+            "--showtemp",
+            "--showpower",
+            "--showclocks",
+            "--csv",
+        ]
     return None
+
+
+# --------------------------------------------------------------------------- #
+# AMD telemetry via sysfs (ROCm has no NVML)
+# --------------------------------------------------------------------------- #
+def _read_text(path: str) -> str:
+    try:
+        with open(path, encoding="utf-8") as fh:
+            return fh.read().strip()
+    except OSError:
+        return ""
+
+
+def _read_int(path: str) -> int | None:
+    try:
+        return int(_read_text(path))
+    except ValueError:
+        return None
+
+
+def _bdf_from_location(location_id: str) -> str:
+    """Decode a KFD ``location_id`` into a PCI BDF (domain:bus:dev.fn)."""
+    try:
+        loc = int(location_id, 0)
+    except ValueError:
+        return ""
+    return "%04x:%02x:%02x.%x" % (
+        (loc >> 32) & 0xFFFF,
+        (loc >> 16) & 0xFF,
+        (loc >> 8) & 0x1F,
+        loc & 0x7,
+    )
+
+
+def amd_sysfs_devices() -> list[dict]:
+    """Per-GPU sysfs paths for AMD GPUs, in HIP / torch device order.
+
+    HIP enumerates devices in KFD topology node order (the CPU node has
+    ``gpu_id 0`` and is skipped), so the n-th GPU node is torch device n.
+    Each node's ``drm_render_minor`` points at /sys/class/drm/renderD<minor>,
+    whose ``device`` symlink is the PCI device that carries the hwmon
+    directory (power, temperature, clocks) and the amdgpu busy attributes.
+    """
+    base = "/sys/class/kfd/kfd/topology/nodes"
+    if not os.path.isdir(base):
+        return []
+    nodes: list[tuple[int, dict[str, str]]] = []
+    for name in os.listdir(base):
+        if not name.isdigit():
+            continue
+        props: dict[str, str] = {}
+        for line in _read_text(os.path.join(base, name, "properties")).splitlines():
+            key, _, value = line.partition(" ")
+            props[key] = value.strip()
+        if props.get("gpu_id", "0") in ("", "0"):
+            continue
+        nodes.append((int(name), props))
+    nodes.sort(key=lambda item: item[0])
+
+    devices: list[dict] = []
+    for index, (_, props) in enumerate(nodes):
+        minor = props.get("drm_render_minor", "")
+        device_dir = f"/sys/class/drm/renderD{minor}/device" if minor else ""
+        if not device_dir or not os.path.isdir(device_dir):
+            device_dir = ""
+        hwmon_dir = ""
+        if device_dir:
+            hwmon_root = os.path.join(device_dir, "hwmon")
+            if os.path.isdir(hwmon_root):
+                entries = sorted(os.listdir(hwmon_root))
+                if entries:
+                    hwmon_dir = os.path.join(hwmon_root, entries[0])
+        devices.append(
+            {
+                "index": index,
+                "bdf": _bdf_from_location(props.get("location_id", "0")),
+                "unique_id": props.get("unique_id", ""),
+                "device_dir": device_dir,
+                "hwmon_dir": hwmon_dir,
+            }
+        )
+    return devices
+
+
+class AmdSysfsSampler:
+    """Power / clock / temperature / utilisation from amdgpu sysfs.
+
+    Reading a handful of sysfs files costs microseconds, so the sampler can
+    poll at the same 0.25 s cadence as NVML without spawning a subprocess.
+    """
+
+    def __init__(self, device: int):
+        self.device = device
+        self.paths: dict | None = None
+        devices = amd_sysfs_devices()
+        if 0 <= device < len(devices):
+            self.paths = devices[device]
+        self.power_limit_w = 0.0
+        if self.paths and self.paths["hwmon_dir"]:
+            cap = _read_int(os.path.join(self.paths["hwmon_dir"], "power1_cap"))
+            if cap:
+                self.power_limit_w = cap / 1e6
+
+    @property
+    def available(self) -> bool:
+        return bool(self.paths and self.paths["device_dir"])
+
+    def _clock_mhz(self) -> int:
+        paths = self.paths
+        if not paths:
+            return 0
+        hwmon = paths["hwmon_dir"]
+        if hwmon:
+            freq = _read_int(os.path.join(hwmon, "freq1_input"))
+            if freq:
+                return int(freq / 1e6)
+        # pp_dpm_sclk: "0: 500Mhz\n1: 2100Mhz *" — the starred line is active.
+        for line in _read_text(
+            os.path.join(paths["device_dir"], "pp_dpm_sclk")
+        ).splitlines():
+            if line.strip().endswith("*"):
+                digits = "".join(ch for ch in line.split(":")[-1] if ch.isdigit())
+                if digits:
+                    return int(digits)
+        return 0
+
+    def _temp_c(self) -> int:
+        paths = self.paths
+        if not paths or not paths["hwmon_dir"]:
+            return 0
+        hwmon = paths["hwmon_dir"]
+        temps = []
+        for name in ("temp1_input", "temp2_input", "temp3_input"):
+            value = _read_int(os.path.join(hwmon, name))
+            if value:
+                temps.append(value / 1000.0)
+        return int(max(temps)) if temps else 0
+
+    def sample(self) -> tuple[float, int, int, int] | None:
+        """Return (power_w, clock_mhz, temp_c, util_pct) or None."""
+        paths = self.paths
+        if not paths or not paths["device_dir"]:
+            return None
+        hwmon = paths["hwmon_dir"]
+        power_uw = None
+        if hwmon:
+            power_uw = _read_int(os.path.join(hwmon, "power1_average"))
+            if power_uw is None:
+                power_uw = _read_int(os.path.join(hwmon, "power1_input"))
+        util = _read_int(os.path.join(paths["device_dir"], "gpu_busy_percent"))
+        return (
+            (power_uw or 0) / 1e6,
+            self._clock_mhz(),
+            self._temp_c(),
+            util or 0,
+        )
+
+
+def _sysfs_snapshot() -> str | None:
+    """One-line-per-GPU telemetry snapshot from sysfs (AMD, no SMI binary)."""
+    devices = amd_sysfs_devices()
+    if not devices:
+        return None
+    lines = []
+    for d in devices:
+        sampler = AmdSysfsSampler(d["index"])
+        sample = sampler.sample()
+        if sample is None:
+            continue
+        power, clock, temp, util = sample
+        mem_used = _read_int(os.path.join(d["device_dir"], "mem_info_vram_used")) or 0
+        mem_total = _read_int(os.path.join(d["device_dir"], "mem_info_vram_total")) or 0
+        lines.append(
+            "gpu%d %s util=%d%% vram=%.1f/%.1f GiB power=%.0f W temp=%d C sclk=%d MHz"
+            % (
+                d["index"],
+                d["bdf"],
+                util,
+                mem_used / (1 << 30),
+                mem_total / (1 << 30),
+                power,
+                temp,
+                clock,
+            )
+        )
+    return "\n".join(lines) or None
 
 
 def sample_smi() -> str | None:
     """Return a one-line-per-GPU SMI snapshot, or None if unavailable."""
     cmd = _smi_command()
     if not cmd:
-        return None
+        return _sysfs_snapshot()
     try:
         out = subprocess.run(
             cmd, capture_output=True, text=True, timeout=15, check=False
         )
     except Exception:  # pragma: no cover - environment dependent
-        return None
+        return _sysfs_snapshot()
     text = out.stdout.strip()
-    return text or None
+    return text or _sysfs_snapshot()
 
 
 # Published HBM bandwidth per part, in GB/s.  Only used to print the achieved
@@ -281,8 +485,16 @@ HBM_PEAK_GBS: dict[str, float] = {
     "H200": 4800.0,
     "H100": 3350.0,
     "A100": 2039.0,
+    "MI355X": 8000.0,
+    "MI350X": 8000.0,
+    "MI350P": 4000.0,
     "MI325X": 6000.0,
     "MI300X": 5300.0,
+    "MI300A": 5300.0,
+    "MI250X": 3276.0,
+    "MI250": 3276.0,
+    "MI210": 1638.0,
+    "Radeon AI PRO R9700": 640.0,
     "RTX PRO 6000": 1792.0,
     "RTX 5090": 1792.0,
     "RTX 4090": 1008.0,
@@ -317,6 +529,8 @@ class PowerSampler(threading.Thread):
         self._stop_event = threading.Event()
         self._t0 = time.time()
         self._handle = None
+        self._amd: AmdSysfsSampler | None = None
+        self.backend = "none"
         nvml = _nvml
         if nvml is not None:
             try:
@@ -325,12 +539,20 @@ class PowerSampler(threading.Thread):
                 self.power_limit_w = (
                     nvml.nvmlDeviceGetPowerManagementLimit(self._handle) / 1000.0
                 )
+                self.backend = "nvml"
             except Exception:  # pragma: no cover - environment dependent
                 self._handle = None
+        if self._handle is None:
+            # ROCm has no NVML: read the amdgpu sysfs attributes instead.
+            amd = AmdSysfsSampler(device)
+            if amd.available:
+                self._amd = amd
+                self.power_limit_w = amd.power_limit_w
+                self.backend = "sysfs"
 
     @property
     def available(self) -> bool:
-        return self._handle is not None
+        return self._handle is not None or self._amd is not None
 
     def reset(self) -> None:
         """Drop the setup/autotune samples and restart the ramp clock."""
@@ -340,14 +562,12 @@ class PowerSampler(threading.Thread):
 
     def run(self) -> None:  # pragma: no cover - timing dependent
         nvml = _nvml
-        if self._handle is None or nvml is None:
+        if self._handle is None and self._amd is None:
             return
         while not self._stop_event.is_set():
             try:
-                self.samples.append(
-                    (
-                        time.time(),
-                        self.phase,
+                if self._handle is not None and nvml is not None:
+                    sample = (
                         nvml.nvmlDeviceGetPowerUsage(self._handle) / 1000.0,
                         nvml.nvmlDeviceGetClockInfo(self._handle, nvml.NVML_CLOCK_SM),
                         nvml.nvmlDeviceGetTemperature(
@@ -355,7 +575,10 @@ class PowerSampler(threading.Thread):
                         ),
                         nvml.nvmlDeviceGetUtilizationRates(self._handle).gpu,
                     )
-                )
+                else:
+                    sample = self._amd.sample() if self._amd is not None else None
+                if sample is not None:
+                    self.samples.append((time.time(), self.phase, *sample))
             except Exception:  # pragma: no cover - environment dependent
                 pass
             self._stop_event.wait(self.interval)
@@ -499,29 +722,26 @@ def resolve_backend(requested: str) -> str:
     # "auto": the FP8 torch burn if the hardware supports _scaled_mm,
     # otherwise the BF16 torch burn. Both need no Triton/gcc toolchain
     # and reach the card power limit.
-    if torch.cuda.is_available():
-        try:
-            _probe = torch.zeros(64, 64, device="cuda", dtype=torch.float32).to(
-                torch.float8_e4m3fn
-            )
-            _probe_t = _probe.t().contiguous().t()
-            _s = torch.tensor(1.0, device="cuda")
-            torch._scaled_mm(_probe, _probe_t, scale_a=_s, scale_b=_s)
-            return "fp8"
-        except Exception:
-            pass
+    if torch.cuda.is_available() and _has_fp8_scaled_mm("cuda"):
+        return "fp8"
     return "torch"
 
 
 def _has_fp8_scaled_mm(device) -> bool:
-    """True if torch._scaled_mm fp8 works on this device/build."""
+    """True if torch._scaled_mm fp8 works on this device/build.
+
+    Probes the exact call shape the fp8 burn uses (out_dtype=bf16, 1-element
+    fp32 scales) so a ROCm build that only supports part of the API falls
+    back to the bf16 torch burn instead of crashing mid-run.
+    """
     try:
-        probe = torch.zeros(32, 32, device=device, dtype=torch.float32).to(
+        probe = torch.zeros(64, 64, device=device, dtype=torch.float32).to(
             torch.float8_e4m3fn
         )
         probe_t = probe.t().contiguous().t()
-        s = torch.tensor(1.0, device=device)
-        out = torch._scaled_mm(probe, probe_t, scale_a=s, scale_b=s)
+        s = torch.ones(1, device=device)
+        out = torch._scaled_mm(probe, probe_t, scale_a=s, scale_b=s,
+                               out_dtype=torch.bfloat16)
         del probe, probe_t, s, out
         return True
     except Exception:
@@ -632,7 +852,7 @@ def _autotune_fp8_dim(
         candidates = [min(1024, max_n)]
     torch.manual_seed(1234)
     torch.cuda.manual_seed_all(1234)
-    s = torch.tensor(1.0, device=dev)
+    s = torch.ones(1, device=dev)
     one = torch.ones((), device=dev)
     n_fp8, n_bf16 = gemm_mix_counts(cfg.gemm_mix)
 
@@ -765,8 +985,21 @@ def _run_fp8_burn(
             LOGGER.info("[GPU %d] fp8 dim forced to %d (autotune skipped)",
                         device, n)
         else:
-            n, streams_bufs = _autotune_fp8_dim(device, dev, cfg, n_streams)
-        s = torch.tensor(1.0, device=dev)
+            try:
+                n, streams_bufs = _autotune_fp8_dim(device, dev, cfg, n_streams)
+            except Exception as exc:
+                # ROCm builds without hipBLASLt fp8 (or without graph capture
+                # for it) land here: the bf16 torch burn still reaches the
+                # power limit, so fall back instead of failing the GPU.
+                LOGGER.warning(
+                    "[GPU %d] fp8 autotune failed (%s); falling back to the "
+                    "bf16 torch burn",
+                    device, exc,
+                )
+                torch.cuda.empty_cache()
+                _run_torch_burn(device, cfg, deadline, result, stop, sampler)
+                return
+        s = torch.ones(1, device=dev)
 
         # Autotuned memory phase: a dedicated alternating-buffers copy sweep
         # (src->dst, alt->src) keeps read+write channels saturated. Buffers
@@ -794,19 +1027,33 @@ def _run_fp8_burn(
             torch.cuda.synchronize(device)
 
             graphs = []
-            for (fa, fb, fc, fa_f32, fb_f32, sa, sb, sc) in streams_bufs:
-                st = torch.cuda.Stream(device=device)
-                g = torch.cuda.CUDAGraph()
-                with torch.cuda.stream(st), torch.cuda.graph(g):
-                    for i in range(reps):
-                        for _ in range(n_fp8):
-                            torch._scaled_mm(fa, fb, scale_a=s, scale_b=s, out_dtype=torch.bfloat16)
-                        for _ in range(n_bf16):
-                            torch.mm(sa, sb, out=sc)
-                        if i % 4 == 3:
-                            fa_f32.to(torch.bfloat16)
-                            fb_f32.to(torch.bfloat16)
-                graphs.append((st, g))
+            try:
+                for (fa, fb, fc, fa_f32, fb_f32, sa, sb, sc) in streams_bufs:
+                    st = torch.cuda.Stream(device=device)
+                    g = torch.cuda.CUDAGraph()
+                    with torch.cuda.stream(st), torch.cuda.graph(g):
+                        for i in range(reps):
+                            for _ in range(n_fp8):
+                                torch._scaled_mm(fa, fb, scale_a=s, scale_b=s, out_dtype=torch.bfloat16)
+                            for _ in range(n_bf16):
+                                torch.mm(sa, sb, out=sc)
+                            if i % 4 == 3:
+                                fa_f32.to(torch.bfloat16)
+                                fb_f32.to(torch.bfloat16)
+                    graphs.append((st, g))
+            except Exception as exc:
+                # Graph capture of hipBLASLt fp8 GEMMs is not supported on
+                # every ROCm build; the bf16 torch burn has its own eager
+                # fallback, so hand over instead of failing the GPU.
+                LOGGER.warning(
+                    "[GPU %d] fp8 graph capture failed (%s); falling back to "
+                    "the bf16 torch burn",
+                    device, exc,
+                )
+                del streams_bufs, ms_src, ms_dst, ms_alt
+                torch.cuda.empty_cache()
+                _run_torch_burn(device, cfg, deadline, result, stop, sampler)
+                return
 
             # Reference checksums from one replay: the captured chain is a
             # pure function of its fixed inputs, so any later divergence is
@@ -968,16 +1215,25 @@ def _run_torch_burn(
                     torch.cuda.synchronize()
 
                 graphs = []
-                for a, b, c, x, y, z, m1, m2 in streams_bufs:
-                    s = torch.cuda.Stream(device=device)
-                    g = torch.cuda.CUDAGraph()
-                    with torch.cuda.stream(s), torch.cuda.graph(g):
-                        for _ in range(replays):
-                            torch.mm(a, b, out=c)
-                            torch.addcmul(y, x, y, out=z)
-                            z.clamp_(-2.0, 2.0)
-                            m2.copy_(m1)
-                    graphs.append((s, g))
+                try:
+                    for a, b, c, x, y, z, m1, m2 in streams_bufs:
+                        s = torch.cuda.Stream(device=device)
+                        g = torch.cuda.CUDAGraph()
+                        with torch.cuda.stream(s), torch.cuda.graph(g):
+                            for _ in range(replays):
+                                torch.mm(a, b, out=c)
+                                torch.addcmul(y, x, y, out=z)
+                                z.clamp_(-2.0, 2.0)
+                                m2.copy_(m1)
+                        graphs.append((s, g))
+                except Exception as exc:
+                    # HIP graph capture of hipBLAS GEMMs is not available on
+                    # every ROCm build; replay the identical op chain eagerly.
+                    LOGGER.warning(
+                        "[GPU %d] graph capture unsupported (%s); replaying eagerly",
+                        device, exc,
+                    )
+                    graphs = []
 
                 # Reference checksums: the captured op chain is a pure function
                 # of its inputs (mm reads a/b, addcmul reads x/y; outputs c/z
@@ -1025,7 +1281,7 @@ def _run_torch_burn(
                 )
         else:
             raise torch.OutOfMemoryError("could not fit burn buffers in VRAM")
-        if not graphs:
+        if not streams_bufs:
             raise torch.OutOfMemoryError("could not fit burn buffers in VRAM")
 
         flops_per_graph = replays * (2.0 * n * n * n + 2.0 * n * n)
@@ -1057,9 +1313,17 @@ def _run_torch_burn(
             # would outrun the GPU and checksums would read in-flight data.
             torch.cuda.synchronize(device)
             t_start = time.perf_counter()
-            for s, g in graphs:
-                with torch.cuda.stream(s):
-                    g.replay()
+            if graphs:
+                for s, g in graphs:
+                    with torch.cuda.stream(s):
+                        g.replay()
+            else:
+                for a, b, c, x, y, z, m1, m2 in streams_bufs:
+                    for _ in range(replays):
+                        torch.mm(a, b, out=c)
+                        torch.addcmul(y, x, y, out=z)
+                        z.clamp_(-2.0, 2.0)
+                        m2.copy_(m1)
             torch.cuda.synchronize(device)
             ms = max((time.perf_counter() - t_start) * 1000.0, 1e-3)
             tflops = (flops_per_graph * n_streams) / (ms / 1000.0) / 1e12
@@ -1544,7 +1808,7 @@ def _format_gpu_summary(r: GpuResult) -> str:
             f"    power: sustained {r.power_compute_w:.0f} W of "
             f"{r.power_limit_w:.0f} W ({100.0 * r.power_fraction():.1f}%) | "
             f"peak {r.power_max_w:.0f} W | {r.temp_max_c:.0f} C | "
-            f"SM {r.clock_sm_mhz:.0f} MHz | util {r.util_pct:.0f}%"
+            f"clk {r.clock_sm_mhz:.0f} MHz | util {r.util_pct:.0f}%"
         )
     if r.hbm_peak_gbs > 0:
         lines.append(
@@ -1602,6 +1866,10 @@ def _write_json(
     payload = {
         "timestamp": _dt.datetime.now().astimezone().isoformat(timespec="seconds"),
         "hostname": socket.gethostname(),
+        "vendor": detect_vendor(),
+        "torch": torch.__version__,
+        "cuda": torch.version.cuda,
+        "hip": torch.version.hip,
         "duration_s": round(elapsed, 1),
         "config": {
             "backend": cfg.compute_backend,
@@ -1642,8 +1910,8 @@ def _report(
             r = results[d]
             if r.power_limit_w <= 0:
                 LOGGER.warning(
-                    "[GPU %d] power gate requested but NVML reported no power "
-                    "limit; cannot verify the power point",
+                    "[GPU %d] power gate requested but no power limit was "
+                    "reported (NVML / amdgpu sysfs); cannot verify the power point",
                     d,
                 )
                 continue
@@ -1736,11 +2004,13 @@ def _run_p2p_phase(args, devices: list[int], log_path: str) -> dict | None:
     pairs = result.get("pairs", {})
     gbps = max((p.get("gbps", 0.0) for p in pairs.values()), default=0.0)
     LOGGER.info(
-        "PCIe phase done: %d iterations, %.1f GB/s, errors=%d, xid=%d, aer=%d",
+        "PCIe phase done: %d iterations, %.1f GB/s, errors=%d, xid=%d, "
+        "gpu_events=%d, aer=%d",
         result.get("iterations", 0),
         gbps,
         result.get("errors", 0),
         result.get("xid_events", 0),
+        result.get("gpu_events", 0),
         result.get("aer_events", 0),
     )
     return result
@@ -1868,6 +2138,7 @@ def _run_workers(args, devices: list[int], log_path: str) -> int:
     if p2p_result and (
         p2p_result.get("errors")
         or p2p_result.get("xid_events")
+        or p2p_result.get("gpu_events")
         or p2p_result.get("error")
     ):
         code = 1
@@ -1953,7 +2224,7 @@ def main(argv: list[str] | None = None) -> int:
     LOGGER.info("mem fraction   : %.2f", cfg.mem_fraction)
     LOGGER.info("compute backend: %s (requested: %s)", effective_backend, cfg.compute_backend)
     LOGGER.info("error checking : %s", cfg.error_check)
-    LOGGER.info("power sampling : %s", "NVML" if _NVML_AVAILABLE else "unavailable")
+    LOGGER.info("power sampling : %s", _power_sampling_backend())
     LOGGER.info("log file       : %s", log_path or "(stdout only)")
     LOGGER.info("=" * 72)
 
@@ -2009,6 +2280,7 @@ def main(argv: list[str] | None = None) -> int:
     if p2p_result and (
         p2p_result.get("errors")
         or p2p_result.get("xid_events")
+        or p2p_result.get("gpu_events")
         or p2p_result.get("error")
     ):
         code = 1

@@ -1,9 +1,19 @@
 # Triton GPU stress test - NVIDIA / CUDA image.
 # The NGC PyTorch image already ships a matching CUDA enabled PyTorch + Triton.
+# install.sh resolves the newest nvcr.io/nvidia/pytorch tag and passes it as
+# PYTORCH_IMAGE.
 #
 # Build from the repository root (the p2p-stress module is copied in too):
 #   docker build -f gpu-stress/Dockerfile.nvidia -t gpu-stress .
-FROM nvcr.io/nvidia/pytorch:26.01-py3
+ARG PYTORCH_IMAGE=nvcr.io/nvidia/pytorch:26.01-py3
+FROM ${PYTORCH_IMAGE}
+
+# pciutils (setpci/lspci) feeds the PCIe AER + link monitors of the p2p phase;
+# ipmitool feeds the BMC monitor when the host has one.
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends pciutils \
+ && (apt-get install -y --no-install-recommends ipmitool || true) \
+ && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /workspace/gpu-stress
 COPY gpu-stress/gpu_stress.py .
