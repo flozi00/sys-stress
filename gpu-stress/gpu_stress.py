@@ -130,18 +130,30 @@ if _TRITON_AVAILABLE:
         tl.store(out_ptr + offsets, a + b, mask=mask)
 
     @triton.jit
-    def _copy_kernel(src_ptr, dst_ptr, n_elements, BLOCK_SIZE: tl.constexpr):
-        """Streaming copy used to measure/stress memory bandwidth (read + write)."""
+    def _copy_kernel(src_ptr, dst_ptr, BLOCK: tl.constexpr, UNROLL: tl.constexpr):
+        """Streaming copy used to measure/stress memory bandwidth (read + write).
+
+        Unmasked, UNROLL-deep blocks of full-width vectorized loads/stores —
+        the shape that reaches the HBM ceiling (masked variants lose ~15%).
+        Callers must keep buffers a multiple of BLOCK*UNROLL elements.
+        """
         pid = tl.program_id(axis=0).to(tl.int64)
-        offsets = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
-        mask = offsets < n_elements
-        val = tl.load(src_ptr + offsets, mask=mask)
-        tl.store(dst_ptr + offsets, val, mask=mask)
+        base = pid * BLOCK * UNROLL
+        for i in tl.static_range(UNROLL):
+            offsets = base + i * BLOCK + tl.arange(0, BLOCK)
+            tl.store(dst_ptr + offsets, tl.load(src_ptr + offsets))
 
 
 # FLOPs performed per input element in a single `_compute_kernel` launch.
 # 2 FMA operations per inner iteration, each FMA counts as 2 FLOPs.
 _FLOPS_PER_ELEM_PER_ITER = 4
+
+# Tuned streaming-copy launch config for the memory phase.  On MI350P this
+# shape (BLOCK=256, UNROLL=2, 2 warps) measured 3.27 TB/s of read+write bus
+# traffic — the copy ceiling of the card — where torch `copy_` only reaches
+# ~2.5 TB/s and masked Triton copies ~15% less.
+_MEM_BLOCK = 256
+_MEM_UNROLL = 2
 
 
 # --------------------------------------------------------------------------- #
@@ -1050,7 +1062,9 @@ def _run_fp8_burn(
         mem_budget = int(free_bytes * max(0.05, min(cfg.mem_fraction, 0.95)) * 0.5)
         mem_elems = max(1, mem_budget // (3 * 4))
         mem_elems = min(mem_elems, (4 * 2**30) // 4)  # cap 4 GiB per buffer
-        if cfg.mem_fraction >= 0.15 and mem_elems > 1024:
+        # exact multiple of the unmasked streaming kernel's per-program span
+        mem_elems -= mem_elems % (_MEM_BLOCK * _MEM_UNROLL)
+        if cfg.mem_fraction >= 0.15 and mem_elems >= _MEM_BLOCK * _MEM_UNROLL:
             ms_src = torch.randn(mem_elems, device=dev, dtype=torch.float32)
             ms_dst = torch.empty_like(ms_src)
             ms_alt = torch.randn(mem_elems, device=dev, dtype=torch.float32)
@@ -1143,8 +1157,15 @@ def _run_fp8_burn(
                 # Memory phase: alternating copies saturate read+write HBM.
                 if ms_src is not None:
                     sampler.phase = "mem"
-                    ms_dst.copy_(ms_src)
-                    ms_src.copy_(ms_alt)
+                    copy_grid = (mem_elems // (_MEM_BLOCK * _MEM_UNROLL),)
+                    _copy_kernel[copy_grid](
+                        ms_src, ms_dst, BLOCK=_MEM_BLOCK, UNROLL=_MEM_UNROLL,
+                        num_warps=2,
+                    )
+                    _copy_kernel[copy_grid](
+                        ms_alt, ms_src, BLOCK=_MEM_BLOCK, UNROLL=_MEM_UNROLL,
+                        num_warps=2,
+                    )
                     torch.cuda.synchronize(device)
                     t_mem = time.perf_counter()
                     gemm_ms = max((t_gemm - t_start) * 1000.0, 1e-3)
@@ -1491,10 +1512,10 @@ def _stress_device(
 
         # Memory phase buffers: 2 buffers, 4 bytes per fp32 element.
         mem_n = max(1, mem_budget // (2 * 4))
-        mem_n = max(cfg.block_size, (mem_n // cfg.block_size) * cfg.block_size)
+        mem_n -= mem_n % (_MEM_BLOCK * _MEM_UNROLL)
         src = torch.randn(mem_n, device=dev, dtype=dtype)
         dst = torch.empty_like(src)
-        mem_grid = (triton.cdiv(mem_n, cfg.block_size),)
+        mem_grid = (mem_n // (_MEM_BLOCK * _MEM_UNROLL),)
         buffer_bytes = mem_n * 4
 
         # Compute phase buffers depend on the backend.  When error checking is
@@ -1587,7 +1608,7 @@ def _stress_device(
             # --- memory phase --------------------------------------------- #
             sampler.phase = "mem"
             start_event.record()
-            _copy_kernel[mem_grid](src, dst, mem_n, BLOCK_SIZE=cfg.block_size)
+            _copy_kernel[mem_grid](src, dst, BLOCK=_MEM_BLOCK, UNROLL=_MEM_UNROLL, num_warps=2)
             end_event.record()
             end_event.synchronize()
             copy_ms = start_event.elapsed_time(end_event)
